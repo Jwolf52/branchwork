@@ -1,0 +1,289 @@
+//! Keyboard shortcuts and the clipboard.
+//!
+//! Map: Tab adds a subtopic, Shift+Tab adds a parent, Enter adds a sibling,
+//! arrows move between topics. Outline: Tab/Shift+Tab indent and outdent,
+//! Up/Down move through rows, Left/Right collapse and expand.
+
+use eframe::egui::{self, Event, Key, Modifiers};
+
+use crate::{canvas, App, Area, Pending, View};
+
+/// Fallback title the text importer uses when pasted text has several
+/// top-level lines; we paste those as separate topics.
+const PASTE_WRAPPER: &str = "\u{1}pasted";
+
+fn key(ctx: &egui::Context, m: Modifiers, k: Key) -> bool {
+    ctx.input_mut(|i| i.consume_key(m, k))
+}
+
+const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
+
+pub fn handle(app: &mut App, ctx: &egui::Context) {
+    // File shortcuts work even while typing.
+    if key(ctx, CMD_SHIFT, Key::S) {
+        app.save_as(ctx);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::S) {
+        app.save(ctx);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::O) {
+        app.guard(ctx, Pending::Open);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::N) {
+        app.guard(ctx, Pending::New);
+    }
+
+    // Check focus now, not last frame's value: a title edit that just ended
+    // must not swallow the next key.
+    if app.editing.is_some() || ctx.memory(|m| m.focused().is_some()) {
+        return;
+    }
+
+    if key(ctx, CMD_SHIFT, Key::Z) || key(ctx, Modifiers::COMMAND, Key::Y) {
+        app.redo(ctx);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::Z) {
+        app.undo(ctx);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::Num0) {
+        app.fit_pending = true;
+    }
+    if key(ctx, Modifiers::COMMAND, Key::Plus) || key(ctx, Modifiers::COMMAND, Key::Equals) {
+        canvas::zoom_step(app, 1.2);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::Minus) {
+        canvas::zoom_step(app, 1.0 / 1.2);
+    }
+    for (k, view, area) in [
+        (Key::Num1, View::Map, Area::Map),
+        (Key::Num2, View::Both, Area::Outline),
+        (Key::Num3, View::Outline, Area::Outline),
+    ] {
+        if key(ctx, Modifiers::COMMAND, k) {
+            app.view = view;
+            app.area = area;
+            app.reveal_map = true;
+            app.reveal_outline = true;
+        }
+    }
+
+    // Clipboard (egui turns Ctrl+C/X/V into these events).
+    let events: Vec<Event> = ctx.input(|i| i.events.clone());
+    for e in &events {
+        match e {
+            Event::Copy => copy(app, ctx),
+            Event::Cut => cut(app, ctx),
+            Event::Paste(text) => paste_text(app, text),
+            _ => {}
+        }
+    }
+
+    handle_tabs(app, ctx);
+
+    let sel = app.selected.clone();
+    if key(ctx, Modifiers::NONE, Key::Enter) {
+        add_sibling(app);
+    }
+    if key(ctx, Modifiers::NONE, Key::Insert) {
+        add_child(app);
+    }
+    if key(ctx, Modifiers::NONE, Key::Delete) || key(ctx, Modifiers::NONE, Key::Backspace) {
+        delete(app);
+    }
+    if key(ctx, Modifiers::NONE, Key::F2) {
+        app.begin_edit(sel.clone(), app.area, None);
+        return;
+    }
+    if key(ctx, Modifiers::NONE, Key::Space) {
+        toggle_fold(app);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::A) {
+        let all = app.ed.root().visible_order().into_iter().map(|(id, _)| id).collect();
+        app.select_many(all, false);
+    }
+    if key(ctx, Modifiers::NONE, Key::Escape) {
+        app.multi.clear();
+    }
+
+    // Move topics among siblings.
+    if key(ctx, Modifiers::ALT, Key::ArrowUp) {
+        app.ed.shift(&sel, -1);
+    }
+    if key(ctx, Modifiers::ALT, Key::ArrowDown) {
+        app.ed.shift(&sel, 1);
+    }
+
+    match app.area {
+        Area::Map => map_arrows(app, ctx),
+        Area::Outline => outline_arrows(app, ctx),
+    }
+
+    // Typing on a selected topic starts editing with what was typed.
+    let typed: String = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Text(t) if !t.trim().is_empty() => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
+    });
+    if !typed.is_empty() && !ctx.input(|i| i.modifiers.command) {
+        app.begin_edit(app.selected.clone(), app.area, Some(typed));
+    }
+}
+
+/// Applies Tab presses collected by the input hook (or by the title editor).
+pub fn handle_tabs(app: &mut App, _ctx: &egui::Context) {
+    let tabs = std::mem::take(&mut app.tabs);
+    for m in tabs {
+        let sel = app.selected.clone();
+        match (app.area, m.shift) {
+            (Area::Map, false) => add_child(app),
+            (Area::Map, true) => {
+                if let Some(id) = app.ed.add_parent(&sel, "Topic") {
+                    app.begin_edit(id, Area::Map, None);
+                }
+            }
+            (Area::Outline, false) => {
+                app.ed.indent(&sel);
+            }
+            (Area::Outline, true) => {
+                app.ed.outdent(&sel);
+            }
+        }
+    }
+}
+
+fn map_arrows(app: &mut App, ctx: &egui::Context) {
+    let dirs = [
+        (Key::ArrowLeft, -1.0, 0.0),
+        (Key::ArrowRight, 1.0, 0.0),
+        (Key::ArrowUp, 0.0, -1.0),
+        (Key::ArrowDown, 0.0, 1.0),
+    ];
+    for (k, dx, dy) in dirs {
+        if key(ctx, Modifiers::NONE, k) {
+            let layout = bw_core::layout::layout_sheet(app.ed.sheet(), &canvas::EguiMeasure(ctx));
+            if let Some(n) = layout.neighbour(&app.selected, dx, dy) {
+                let id = n.id.clone();
+                app.select(id);
+            }
+        }
+    }
+}
+
+fn outline_arrows(app: &mut App, ctx: &egui::Context) {
+    let order = app.ed.root().visible_order();
+    let Some(pos) = order.iter().position(|(id, _)| *id == app.selected) else { return };
+    if key(ctx, Modifiers::NONE, Key::ArrowUp) && pos > 0 {
+        app.select(order[pos - 1].0.clone());
+    }
+    if key(ctx, Modifiers::NONE, Key::ArrowDown) && pos + 1 < order.len() {
+        app.select(order[pos + 1].0.clone());
+    }
+    let sel = app.selected.clone();
+    let (has_kids, collapsed) = app.ed.topic(&sel).map(|t| (!t.children.is_empty(), t.collapsed)).unwrap_or_default();
+    if key(ctx, Modifiers::NONE, Key::ArrowLeft) {
+        if has_kids && !collapsed {
+            app.ed.set_collapsed(&sel, true);
+        } else if let Some((p, _)) = app.ed.root().parent_of(&sel) {
+            app.select(p);
+        }
+    }
+    if key(ctx, Modifiers::NONE, Key::ArrowRight) && has_kids {
+        if collapsed {
+            app.ed.set_collapsed(&sel, false);
+        } else if let Some(c) = app.ed.topic(&sel).and_then(|t| t.children.first()) {
+            let id = c.id.clone();
+            app.select(id);
+        }
+    }
+}
+
+pub fn add_child(app: &mut App) {
+    if let Some(id) = app.ed.add_child(&app.selected.clone(), "Topic") {
+        app.begin_edit(id, app.area, None);
+    }
+}
+
+pub fn add_sibling(app: &mut App) {
+    if let Some(id) = app.ed.add_sibling(&app.selected.clone(), "Topic") {
+        app.begin_edit(id, app.area, None);
+    }
+}
+
+/// Deletes every selected topic (the central topic stays).
+pub fn delete(app: &mut App) {
+    if let Some(next) = app.ed.delete_many(&app.selection()) {
+        app.select(next);
+    }
+}
+
+/// Folds the selected topics, or unfolds them if they are all folded.
+pub fn toggle_fold(app: &mut App) {
+    let sel = app.selection();
+    let all_folded = sel
+        .iter()
+        .filter_map(|id| app.ed.topic(id))
+        .filter(|t| !t.children.is_empty())
+        .all(|t| t.collapsed);
+    app.ed.set_collapsed_many(&sel, !all_folded);
+    // Topics hidden inside a folded one can't stay selected.
+    let ed = &app.ed;
+    let visible: Vec<_> = sel.iter().filter(|s| !sel.iter().any(|o| o != *s && ed.topic(o).is_some_and(|t| t.collapsed && t.contains(s)))).cloned().collect();
+    if visible.len() != sel.len() {
+        app.select_many(visible, false);
+    }
+}
+
+pub fn copy(app: &mut App, ctx: &egui::Context) {
+    if let Some(t) = app.ed.topic(&app.selected) {
+        let t = t.clone();
+        // Also put an indented outline on the system clipboard for other apps.
+        ctx.copy_text(bw_core::io::text::export(&t));
+        app.clipboard = Some(t);
+    }
+}
+
+pub fn cut(app: &mut App, ctx: &egui::Context) {
+    if app.selected == app.ed.root().id {
+        return;
+    }
+    // Only the main selected topic is copied, so only it is removed.
+    copy(app, ctx);
+    if let Some(next) = app.ed.delete(&app.selected.clone()) {
+        app.select(next);
+    }
+}
+
+pub fn paste(app: &mut App) {
+    let Some(t) = app.clipboard.clone() else { return };
+    if let Some(id) = app.ed.paste(&app.selected.clone(), &t) {
+        app.select(id);
+    }
+}
+
+/// Pastes our own copied topic if the clipboard still holds it, otherwise
+/// turns pasted text (one topic per line, indentation = nesting) into topics.
+fn paste_text(app: &mut App, text: &str) {
+    if let Some(t) = &app.clipboard {
+        if bw_core::io::text::export(t).trim() == text.trim() {
+            paste(app);
+            return;
+        }
+    }
+    if text.trim().is_empty() {
+        return;
+    }
+    let tree = bw_core::io::text::import(text, PASTE_WRAPPER);
+    let parts = if tree.title == PASTE_WRAPPER { tree.children } else { vec![tree] };
+    let parent = app.selected.clone();
+    let mut last = None;
+    for p in &parts {
+        last = app.ed.paste(&parent, p);
+    }
+    if let Some(id) = last {
+        app.select(id);
+    }
+}

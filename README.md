@@ -5,7 +5,7 @@ It opens and saves `.xmind` files, so existing maps keep working.
 
 ## Features
 
-- **Map editing**: keyboard-first (Tab, Enter, F2, Delete, arrows), drag a topic onto another to move it, undo/redo, zoom/pan, several sheets per file.
+- **Map editing**: keyboard-first (Tab, Enter, F2, Delete, arrows), drag a topic onto another to move it, undo/redo, zoom/pan (touchpad pinch-to-zoom included, also on Wayland), several sheets per file.
 - **Edit in the bubble**: click a selected topic again (or press F2, or just type) and the text is edited right inside its bubble, which grows as you type.
 - **Select several topics**: drag a box on empty space, or Ctrl/Shift+click. Style changes, Delete, fold and drag-to-move then apply to all of them (one undo step). Ctrl+A selects all.
 - **Fold knobs**: hover a topic to see a small knob where its branches meet; click it to fold or unfold that branch. A folded branch shows a count you can click to open it again.
@@ -16,8 +16,9 @@ It opens and saves `.xmind` files, so existing maps keep working.
 - **Styling**: 5 built-in themes (Paper, Midnight, Meadow, Ember, Slate); per-topic bubble shape (rounded, rectangle, capsule, ellipse, diamond, hexagon, double outline, underline, text only), fill, border, text colour, size, bold/italic and line style.
 - **Branch line colours**: a topic's line colour colours the line into it and every line below it; set it on the central topic to recolour the whole map. Format ▸ Line colour has quick swatches; the Details panel has a full picker.
 - **Format menu and Details panel**: Layout, Theme, Line style, Bubble shape and Line colour are submenus; the panel's Topic, Bubble, Text, Branch lines and Sheet sections fold open and shut.
-- **Import**: `.xmind` (new `content.json` and legacy `content.xml`), Markdown, OPML, FreeMind/Freeplane `.mm`, indented text. Pasting text also turns lines into topics.
+- **Import**: `.xmind` (new `content.json` and legacy `content.xml`), Markdown, OPML, FreeMind/Freeplane `.mm`, indented text. Pasting text also turns lines into topics; pasted Markdown (with `#` headings) is read like an opened `.md` file, and pasting a whole map into an empty map replaces the central topic.
 - **Export**: PNG, SVG, PDF, Markdown, OPML, FreeMind, indented text, `.xmind`.
+- **Agent connection (MCP)**: an AI agent can read and edit the open map live, see [Connecting an agent](#connecting-an-agent-mcp).
 - **Own format**: `.bwmap` (JSON) keeps everything: all sheets, themes, styles and notes.
 
 ## Building
@@ -43,6 +44,38 @@ The app icon is drawn in `assets/icon.svg`. After changing it, run
 `cargo run -p bw-core --example make_icon` to regenerate `icon.ico` (built into the Windows exe),
 `icon-128.rgba` (window and taskbar icon) and `icon-256.png` (for a Linux `.desktop` file;
 the window's app id is `branchwork`).
+
+## Connecting an agent (MCP)
+
+Branchwork includes an [MCP](https://modelcontextprotocol.io) server, so an AI agent (Claude Code, Claude Desktop or any MCP client) can work on the map open in the window. Changes appear on screen as they happen, and each one is a normal undo step (Ctrl+Z).
+
+Register the command `branchwork mcp` with your client. For Claude Code:
+
+```sh
+claude mcp add branchwork -- /path/to/branchwork mcp
+```
+
+For Claude Desktop or other clients, add it to the client's MCP config:
+
+```json
+{ "mcpServers": { "branchwork": { "command": "/path/to/branchwork", "args": ["mcp"] } } }
+```
+
+If Branchwork isn't running when the agent first uses a tool, it is started. Closing the agent leaves the window open.
+
+**Tools**
+
+| Read | Edit (each call is one undo step, all or nothing) | App |
+|---|---|---|
+| `get_document`: sheets, selection, file, unsaved changes | `add_topics`: nested topics with notes, labels and style | `select_topics` |
+| `get_map`: topic tree with ids | `update_topics`: title, notes, labels, fold, style | `save` (.bwmap / .xmind) |
+| `find_topics`: search titles, notes, labels | `move_topics`, `delete_topics` | `export` (any export format) |
+| `render_preview`: PNG of a sheet | `import_outline`: Markdown or indented text | `open_file`, `new_map` |
+| | `update_sheet` (layout, theme, line style), `add_sheet`, `delete_sheet`, `show_sheet`, `undo`, `redo` | |
+
+`open_file` and `new_map` refuse while there are unsaved changes unless the agent passes `discard_unsaved: true`.
+
+**How it connects**: the app listens on `127.0.0.1` on a random port and writes the port and a random token to `$XDG_RUNTIME_DIR/branchwork/mcp-endpoint.json` (Linux; readable only by you) or `%APPDATA%\Branchwork\mcp-endpoint.json` (Windows). `branchwork mcp` reads that file to connect, so only your own user account can drive the app. If several windows are open, the most recently started one is used. The code is in `crates/core/src/automation.rs` (the tools) and `crates/app/src/mcp.rs` (server and bridge).
 
 ## XMind files
 

@@ -387,7 +387,13 @@ version = "0.1.0"
 dependencies = [
  "bw-core",
  "eframe",
+ "libc",
+ "raw-window-handle",
  "rfd",
+ "serde_json",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "winresource",
 ]
 

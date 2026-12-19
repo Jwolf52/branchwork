@@ -32,7 +32,8 @@ fn main() {
     shapes.children[1].style.line_color = Some(bw_core::Color::rgb(0x2a, 0x9d, 0x8f));
 
     let sheets = [
-        (LayoutKind::MindMap, "Paper", &root),
+        (LayoutKind::MindMap, "Matte", &root),
+        (LayoutKind::Logic, "Paper", &root),
         (LayoutKind::Logic, "Midnight", &root),
         (LayoutKind::Tree, "Meadow", &root),
         (LayoutKind::TimelineDown, "Midnight", &root),

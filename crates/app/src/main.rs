@@ -6,8 +6,10 @@ mod canvas;
 mod files;
 mod inspector;
 mod keys;
+mod mcp;
 mod menus;
 mod outline;
+mod pinch;
 mod settings;
 
 use std::path::PathBuf;
@@ -25,6 +27,11 @@ fn icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result<()> {
+    // `branchwork mcp`: the MCP server an agent runs (see src/mcp.rs).
+    if std::env::args_os().nth(1).is_some_and(|a| a == "mcp") {
+        mcp::run_bridge();
+        return Ok(());
+    }
     let start_file = std::env::args_os().nth(1).map(PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -33,6 +40,11 @@ fn main() -> eframe::Result<()> {
             .with_icon(Arc::new(icon()))
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([640.0, 400.0]),
+        // With vsync on, a buffer swap on Wayland waits for the compositor's
+        // frame callback, which never arrives while the window is on a hidden
+        // workspace. The event loop then stalls and the compositor reports
+        // "not responding". egui only repaints on demand, so vsync buys nothing.
+        vsync: false,
         ..Default::default()
     };
     eframe::run_native(
@@ -40,11 +52,14 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let settings = Settings::load();
+            apply_style(&cc.egui_ctx);
             cc.egui_ctx.set_theme(settings.theme);
             let mut app = App {
                 ui_theme: settings.theme,
                 show_inspector: settings.inspector_open,
                 saved_settings: settings,
+                pinch: pinch::Pinch::start(cc),
+                mcp: mcp::Server::start(&cc.egui_ctx),
                 ..App::default()
             };
             if let Some(p) = start_file {
@@ -116,6 +131,8 @@ pub struct App {
     /// Dragging the central topic pans the map.
     pub pan_drag: bool,
     pub ui_theme: ThemePreference,
+    /// Touchpad pinch listener (Wayland only).
+    pub pinch: Option<pinch::Pinch>,
     pub saved_settings: Settings,
     pub editing: Option<EditState>,
     pub view: View,
@@ -144,6 +161,10 @@ pub struct App {
     pub show_help: bool,
     pub inspector: inspector::Buffers,
     pub last_title: String,
+    /// Native file dialog running on a background thread.
+    pub file_dialog: Option<files::ActiveDialog>,
+    /// Listens for MCP tool calls from agents.
+    pub mcp: Option<mcp::Server>,
 }
 
 impl Default for App {
@@ -159,7 +180,8 @@ impl Default for App {
             multi: Vec::new(),
             marquee: None,
             pan_drag: false,
-            ui_theme: ThemePreference::System,
+            ui_theme: ThemePreference::Dark,
+            pinch: None,
             saved_settings: Settings::default(),
             editing: None,
             view: View::Map,
@@ -185,6 +207,8 @@ impl Default for App {
             show_help: false,
             inspector: Default::default(),
             last_title: String::new(),
+            file_dialog: None,
+            mcp: None,
         }
     }
 }
@@ -198,7 +222,56 @@ pub fn from_c32(c: Color32) -> Color {
     Color { r, g, b, a }
 }
 
-pub const ACCENT: Color32 = Color32::from_rgb(0x2f, 0x7d, 0xf6);
+pub const ACCENT: Color32 = Color32::from_rgb(0xe6, 0x8e, 0x0d);
+
+/// Square corners in both modes, and Matte Black–style near-black panels in
+/// dark mode, to sit in with an Omarchy desktop.
+fn apply_style(ctx: &egui::Context) {
+    use egui::{Rounding, Stroke, Theme};
+    let rgb = |hex: u32| Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
+    for theme in [Theme::Dark, Theme::Light] {
+        ctx.style_mut_of(theme, |s| {
+            let v = &mut s.visuals;
+            v.window_rounding = Rounding::ZERO;
+            v.menu_rounding = Rounding::ZERO;
+            let w = &mut v.widgets;
+            for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                state.rounding = Rounding::ZERO;
+            }
+            v.hyperlink_color = ACCENT;
+        });
+    }
+    ctx.style_mut_of(Theme::Dark, |s| {
+        let v = &mut s.visuals;
+        v.panel_fill = rgb(0x121212);
+        v.window_fill = rgb(0x121212);
+        v.window_stroke = Stroke::new(1.0_f32, rgb(0x333333));
+        v.extreme_bg_color = rgb(0x090909);
+        v.faint_bg_color = rgb(0x181818);
+        v.code_bg_color = rgb(0x1e1e1e);
+        v.selection.bg_fill = rgb(0x5c3d10);
+        v.selection.stroke = Stroke::new(1.0_f32, rgb(0xf2f2f2));
+        v.text_cursor.stroke.color = ACCENT;
+        let w = &mut v.widgets;
+        w.noninteractive.bg_fill = rgb(0x121212);
+        w.noninteractive.weak_bg_fill = rgb(0x121212);
+        w.noninteractive.bg_stroke = Stroke::new(1.0_f32, rgb(0x2a2a2a));
+        w.noninteractive.fg_stroke = Stroke::new(1.0_f32, rgb(0xbebebe));
+        for (state, fill, border) in [
+            (&mut w.inactive, 0x1e1e1e, 0x1e1e1e),
+            (&mut w.hovered, 0x2a2a2a, 0x555555),
+            (&mut w.active, 0x333333, 0xe68e0d),
+            (&mut w.open, 0x1e1e1e, 0x333333),
+        ] {
+            state.bg_fill = rgb(fill);
+            state.weak_bg_fill = rgb(fill);
+            state.bg_stroke = Stroke::new(1.0_f32, rgb(border));
+        }
+        w.inactive.fg_stroke = Stroke::new(1.0_f32, rgb(0xbebebe));
+        w.hovered.fg_stroke = Stroke::new(1.5_f32, rgb(0xeaeaea));
+        w.active.fg_stroke = Stroke::new(2.0_f32, rgb(0xeaeaea));
+    });
+}
 pub const TITLE_EDIT_ID: &str = "bw-title-edit";
 
 impl App {
@@ -298,7 +371,7 @@ impl App {
     }
 
     /// Keeps the selection pointing at a topic that exists (after undo, etc.).
-    fn fix_selection(&mut self) {
+    pub fn fix_selection(&mut self) {
         if !self.multi.is_empty() {
             let ed = &self.ed;
             self.multi.retain(|id| ed.topic(id).is_some());
@@ -388,9 +461,7 @@ impl App {
                     ui.horizontal(|ui| {
                         if ui.button("Save").clicked() {
                             self.pending = None;
-                            if self.save(ctx) {
-                                self.run_pending(ctx, p.clone());
-                            }
+                            self.save_then(ctx, Some(p.clone()));
                         }
                         if ui.button("Don't save").clicked() {
                             self.pending = None;
@@ -413,10 +484,10 @@ impl App {
         }
     }
 
-    fn run_pending(&mut self, ctx: &egui::Context, action: Pending) {
+    pub(crate) fn run_pending(&mut self, ctx: &egui::Context, action: Pending) {
         match action {
             Pending::New => self.new_doc(),
-            Pending::Open => self.open_dialog(),
+            Pending::Open => self.open_dialog(ctx),
             Pending::OpenPath(p) => self.open_file(p),
             Pending::Quit => {
                 self.allow_close = true;
@@ -427,7 +498,21 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Stop reading winit's Wayland connection before it closes.
+        if let Some(p) = &mut self.pinch {
+            p.stop();
+        }
+        if let Some(s) = &self.mcp {
+            s.stop();
+        }
+    }
+
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(p) = &self.pinch {
+            p.drain_into(&mut raw.events);
+        }
+
         // When no text field has focus, Tab means "add child" / "indent", so
         // take it away from egui before it moves keyboard focus.
         // While a title is being edited, Tab commits it and then acts as usual.
@@ -452,6 +537,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_file_dialog(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Pending::Quit);
@@ -460,6 +546,7 @@ impl eframe::App for App {
             self.guard(ctx, Pending::OpenPath(path));
         }
 
+        mcp::Server::process(self, ctx);
         self.fix_selection();
         if self.pending.is_none() && self.error.is_none() {
             keys::handle(self, ctx);

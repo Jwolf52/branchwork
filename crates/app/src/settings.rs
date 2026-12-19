@@ -13,19 +13,23 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: ThemePreference::System, inspector_open: true }
+        Self { theme: ThemePreference::Dark, inspector_open: true }
     }
 }
 
-fn path() -> Option<PathBuf> {
-    let dir = if cfg!(windows) {
+/// `%APPDATA%\Branchwork` or `~/.config/branchwork`.
+pub fn config_dir() -> Option<PathBuf> {
+    Some(if cfg!(windows) {
         PathBuf::from(std::env::var_os("APPDATA")?).join("Branchwork")
     } else if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
         PathBuf::from(x).join("branchwork")
     } else {
         PathBuf::from(std::env::var_os("HOME")?).join(".config").join("branchwork")
-    };
-    Some(dir.join("settings.txt"))
+    })
+}
+
+fn path() -> Option<PathBuf> {
+    Some(config_dir()?.join("settings.txt"))
 }
 
 pub fn theme_name(t: ThemePreference) -> &'static str {
@@ -45,7 +49,7 @@ impl Settings {
             match (k.trim(), v.trim()) {
                 ("theme", "light") => s.theme = ThemePreference::Light,
                 ("theme", "dark") => s.theme = ThemePreference::Dark,
-                ("theme", _) => s.theme = ThemePreference::System,
+                ("theme", "system") => s.theme = ThemePreference::System,
                 ("inspector", v) => s.inspector_open = v != "closed",
                 _ => {}
             }

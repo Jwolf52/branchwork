@@ -1,12 +1,30 @@
 //! New, open, save and export.
 
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use bw_core::io::{self, Format};
 use bw_core::model::Document;
 use eframe::egui;
 
-use crate::App;
+use crate::{App, Pending};
+
+/// What to do when a background file dialog closes with a chosen path.
+enum DialogKind {
+    Open,
+    SaveAs { after: Option<Pending> },
+    Export(ExportKind),
+}
+
+/// An in-flight native file dialog running on a worker thread.
+///
+/// On Linux/Wayland, `rfd::FileDialog` blocks waiting on xdg-desktop-portal;
+/// running it on the UI thread stalls winit's event loop so it stops answering
+/// compositor `xdg_wm_base.ping` heartbeats and triggers "not responding".
+pub struct ActiveDialog {
+    kind: DialogKind,
+    rx: Receiver<Option<PathBuf>>,
+}
 
 #[derive(Clone, Copy, Debug)]
 pub enum ExportKind {
@@ -98,7 +116,70 @@ impl App {
         self.reset_view_state();
     }
 
-    pub fn open_dialog(&mut self) {
+    fn spawn_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        kind: DialogKind,
+        run: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    ) {
+        if self.file_dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        match std::thread::Builder::new().name("bw-file-dialog".into()).spawn(move || {
+            let result = run();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        }) {
+            Ok(_) => self.file_dialog = Some(ActiveDialog { kind, rx }),
+            Err(e) => self.error = Some(format!("Could not open file dialog:\n{e}")),
+        }
+    }
+
+    /// Finishes an in-flight background file dialog once the user picks a file
+    /// or cancels. Called once per frame.
+    pub fn poll_file_dialog(&mut self, ctx: &egui::Context) {
+        let result = match &self.file_dialog {
+            Some(d) => match d.rx.try_recv() {
+                Ok(path) => path,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => None,
+            },
+            None => return,
+        };
+        let dialog = self.file_dialog.take().unwrap();
+        let Some(p) = result else { return };
+        match dialog.kind {
+            DialogKind::Open => self.open_file(p),
+            DialogKind::SaveAs { after } => {
+                let p = match Format::from_path(&p) {
+                    Some(Format::Native | Format::XMind) => p,
+                    _ => with_ext(p, "bwmap"),
+                };
+                if self.write_to(ctx, p.clone()) {
+                    self.path = Some(p);
+                    if let Some(next) = after {
+                        self.run_pending(ctx, next);
+                    }
+                }
+            }
+            DialogKind::Export(kind) => {
+                self.end_edit(ctx, true);
+                let (_, ext) = kind.filter();
+                let p = with_ext(p, ext);
+                match io::save_path(&p, &self.ed.doc, self.ed.active) {
+                    Ok(()) => self.set_status(ctx, format!("Exported {}", p.display())),
+                    Err(e) => self.error = Some(format!("Could not export {}:\n{e}", p.display())),
+                }
+            }
+        }
+    }
+
+    pub fn open_dialog(&mut self, ctx: &egui::Context) {
+        if self.file_dialog.is_some() {
+            return;
+        }
         let mut d = rfd::FileDialog::new()
             .add_filter("All supported", io::OPEN_EXTENSIONS)
             .add_filter("Branchwork map", &["bwmap"])
@@ -110,9 +191,7 @@ impl App {
         if let Some(dir) = start_dir(&self.path) {
             d = d.set_directory(dir);
         }
-        if let Some(p) = d.pick_file() {
-            self.open_file(p);
-        }
+        self.spawn_dialog(ctx, DialogKind::Open, move || d.pick_file());
     }
 
     pub fn open_file(&mut self, path: PathBuf) {
@@ -150,15 +229,34 @@ impl App {
         }
     }
 
-    /// Saves in place, or asks where. Returns true if saved.
-    pub fn save(&mut self, ctx: &egui::Context) -> bool {
+    /// Saves in place, or asks where.
+    pub fn save(&mut self, ctx: &egui::Context) {
+        self.save_then(ctx, None);
+    }
+
+    /// Saves in place (or asks where), then runs `after` once the save succeeds.
+    pub fn save_then(&mut self, ctx: &egui::Context, after: Option<Pending>) {
         match self.path.clone() {
-            Some(p) => self.write_to(ctx, p),
-            None => self.save_as(ctx),
+            Some(p) => {
+                if self.write_to(ctx, p) {
+                    if let Some(next) = after {
+                        self.run_pending(ctx, next);
+                    }
+                }
+            }
+            None => self.save_as_then(ctx, after),
         }
     }
 
-    pub fn save_as(&mut self, ctx: &egui::Context) -> bool {
+    pub fn save_as(&mut self, ctx: &egui::Context) {
+        self.save_as_then(ctx, None);
+    }
+
+    fn save_as_then(&mut self, ctx: &egui::Context, after: Option<Pending>) {
+        if self.file_dialog.is_some() {
+            return;
+        }
+        self.end_edit(ctx, true);
         let mut d = rfd::FileDialog::new()
             .add_filter("Branchwork map", &["bwmap"])
             .add_filter("XMind map", &["xmind"])
@@ -166,17 +264,7 @@ impl App {
         if let Some(dir) = start_dir(&self.path) {
             d = d.set_directory(dir);
         }
-        let Some(p) = d.save_file() else { return false };
-        let p = match Format::from_path(&p) {
-            Some(Format::Native | Format::XMind) => p,
-            _ => with_ext(p, "bwmap"),
-        };
-        if self.write_to(ctx, p.clone()) {
-            self.path = Some(p);
-            true
-        } else {
-            false
-        }
+        self.spawn_dialog(ctx, DialogKind::SaveAs { after }, move || d.save_file());
     }
 
     fn write_to(&mut self, ctx: &egui::Context, p: PathBuf) -> bool {
@@ -200,6 +288,9 @@ impl App {
     }
 
     pub fn export(&mut self, ctx: &egui::Context, kind: ExportKind) {
+        if self.file_dialog.is_some() {
+            return;
+        }
         self.end_edit(ctx, true);
         let (name, ext) = kind.filter();
         let sheet = &self.ed.sheet().title;
@@ -209,11 +300,6 @@ impl App {
         if let Some(dir) = start_dir(&self.path) {
             d = d.set_directory(dir);
         }
-        let Some(p) = d.save_file() else { return };
-        let p = with_ext(p, ext);
-        match io::save_path(&p, &self.ed.doc, self.ed.active) {
-            Ok(()) => self.set_status(ctx, format!("Exported {}", p.display())),
-            Err(e) => self.error = Some(format!("Could not export {}:\n{e}", p.display())),
-        }
+        self.spawn_dialog(ctx, DialogKind::Export(kind), move || d.save_file());
     }
 }

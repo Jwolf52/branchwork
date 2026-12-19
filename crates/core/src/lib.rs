@@ -9,6 +9,7 @@
 //! - [`io`]: file formats (import and export)
 //! - [`export`]: SVG, PNG and PDF
 
+pub mod automation;
 pub mod commands;
 pub mod export;
 pub mod io;

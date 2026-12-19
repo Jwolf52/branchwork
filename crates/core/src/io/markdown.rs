@@ -101,6 +101,16 @@ pub fn import(src: &str, fallback_title: &str) -> Topic {
     wrap_roots(roots, fallback_title)
 }
 
+/// True if pasted text should be read as Markdown rather than indented text:
+/// it has an ATX heading (`#` to `######` followed by a space).
+pub fn looks_like_markdown(src: &str) -> bool {
+    src.lines().any(|l| {
+        let l = l.trim_start();
+        let hashes = l.chars().take_while(|c| *c == '#').count();
+        (1..=6).contains(&hashes) && l[hashes..].starts_with([' ', '\t'])
+    })
+}
+
 /// One line of Markdown-safe text (special characters backslash-escaped).
 fn one_line(s: &str) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -149,6 +159,25 @@ mod tests {
         let back = import(&export(&deep), "x");
         assert_eq!(back.shape(), deep.shape());
         assert_eq!(back.children[0].notes.as_deref(), Some("Line one\nLine two"));
+    }
+
+    #[test]
+    fn detects_markdown() {
+        assert!(looks_like_markdown("# Garden\n\n## Veg\n- Tomatoes\n"));
+        assert!(looks_like_markdown("intro\n  ## Branch\n"));
+        assert!(!looks_like_markdown("Root\n\tChild\n  - bullet\n"));
+        assert!(!looks_like_markdown("#hashtag\n####### seven\n"));
+    }
+
+    #[test]
+    fn skill_format() {
+        let src = "# Garden Plan\n\n## Vegetables\nSpring planting only.\n- Tomatoes\n  - Cherry\n  - Roma\n- Lettuce\n\n## Tools\n- Hoe\n- Watering can\n";
+        let t = import(src, "x");
+        assert_eq!(
+            t.shape(),
+            "Garden Plan\n  Vegetables\n    Tomatoes\n      Cherry\n      Roma\n    Lettuce\n  Tools\n    Hoe\n    Watering can\n"
+        );
+        assert_eq!(t.children[0].notes.as_deref(), Some("Spring planting only."));
     }
 
     #[test]

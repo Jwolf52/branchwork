@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use crate::model::{BubbleShape, Color, Topic, TopicId, TopicStyle};
 
-pub const DEFAULT_THEME: &str = "Paper";
+pub const DEFAULT_THEME: &str = "Matte";
 
 #[derive(Clone, Debug)]
 pub struct Theme {
@@ -30,6 +30,22 @@ const fn c(hex: u32) -> Color {
 }
 
 pub const THEMES: &[Theme] = &[
+    // Near-black, square corners and an amber accent, after Omarchy's Matte Black.
+    // First in the list, so it is also the fallback for unknown theme names.
+    Theme {
+        name: "Matte",
+        background: c(0x121212),
+        root_fill: c(0xe68e0d),
+        root_text: c(0x0d0d0d),
+        branches: &[c(0xd35f5f), c(0xffc107), c(0x8a8a8d), c(0xc63d3d), c(0xf59e0b), c(0xbebebe)],
+        sub_fill: c(0x1e1e1e),
+        sub_text: c(0xbebebe),
+        border_width: 2.0,
+        line_width: 2.0,
+        font_sizes: [22.0, 16.0, 14.0],
+        radius: 0.0,
+        underline_subtopics: false,
+    },
     Theme {
         name: "Paper",
         background: c(0xfbfaf7),

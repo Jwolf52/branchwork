@@ -13,6 +13,15 @@ path = "src/main.rs"
 bw-core = { path = "../core" }
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 rfd = "0.15"
+serde_json = "1"
+
+# Touchpad pinch-to-zoom on Wayland (see src/pinch.rs).
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

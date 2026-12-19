@@ -265,7 +265,12 @@ pub fn paste(app: &mut App) {
 }
 
 /// Pastes our own copied topic if the clipboard still holds it, otherwise
-/// turns pasted text (one topic per line, indentation = nesting) into topics.
+/// turns pasted text into topics. Markdown (anything with `#` headings) is
+/// read like an opened `.md` file, so headings nest and paragraphs become
+/// notes; other text is one topic per line, indentation = nesting.
+///
+/// Pasting a whole Markdown map (one `#` heading) into an empty map replaces
+/// the placeholder central topic instead of nesting under it.
 fn paste_text(app: &mut App, text: &str) {
     if let Some(t) = &app.clipboard {
         if bw_core::io::text::export(t).trim() == text.trim() {
@@ -273,10 +278,22 @@ fn paste_text(app: &mut App, text: &str) {
             return;
         }
     }
+    let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return;
     }
-    let tree = bw_core::io::text::import(text, PASTE_WRAPPER);
+    let is_md = bw_core::io::markdown::looks_like_markdown(text);
+    let tree = if is_md {
+        bw_core::io::markdown::import(text, PASTE_WRAPPER)
+    } else {
+        bw_core::io::text::import(text, PASTE_WRAPPER)
+    };
+    if is_md && tree.title != PASTE_WRAPPER && app.ed.root().children.is_empty() {
+        let id = app.ed.replace_root(&tree);
+        app.select(id);
+        app.fit_pending = true;
+        return;
+    }
     let parts = if tree.title == PASTE_WRAPPER { tree.children } else { vec![tree] };
     let parent = app.selected.clone();
     let mut last = None;

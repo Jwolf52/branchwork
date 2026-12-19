@@ -95,6 +95,38 @@ impl Editor {
         true
     }
 
+    /// Applies a batch of changes as one undo step. `f` gets the document and
+    /// the active sheet index. If it fails, the document is left exactly as
+    /// it was; if it changes nothing, no undo step is recorded.
+    pub fn transaction<T>(
+        &mut self,
+        f: impl FnOnce(&mut Document, &mut usize) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let before = (self.doc.clone(), self.active);
+        let mut active = self.active;
+        match f(&mut self.doc, &mut active) {
+            Err(e) => {
+                self.doc = before.0;
+                Err(e)
+            }
+            Ok(v) => {
+                self.active = active.min(self.doc.sheets.len().saturating_sub(1));
+                if self.doc != before.0 {
+                    self.revision += 1;
+                    self.last_tag = None;
+                    self.undo.push(before);
+                    if self.undo.len() > MAX_UNDO {
+                        self.undo.remove(0);
+                    }
+                    self.redo.clear();
+                } else if self.active != before.1 {
+                    self.last_tag = None;
+                }
+                Ok(v)
+            }
+        }
+    }
+
     /// Replace the whole document (open/new). Clears history.
     pub fn load(&mut self, doc: Document) {
         *self = Self { revision: self.revision + 1, ..Self::new(doc) };
@@ -247,6 +279,20 @@ impl Editor {
         p.collapsed = false;
         p.children.push(t);
         Some(id)
+    }
+
+    /// Replaces the central topic's title, notes and subtopics with a copy of
+    /// `tree` (one undo step). The central topic keeps its id and style.
+    pub fn replace_root(&mut self, tree: &Topic) -> TopicId {
+        self.checkpoint(None);
+        let mut t = tree.clone();
+        t.reassign_ids();
+        let root = &mut self.sheet_mut().root;
+        root.title = t.title;
+        root.notes = t.notes;
+        root.children = t.children;
+        root.collapsed = false;
+        root.id.clone()
     }
 
     // ---- content ---------------------------------------------------------

@@ -345,7 +345,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if let Some(n) = layout.node(&id) {
             let r = view.rect(&n.rect).expand(4.0);
             let w = if id == app.selected { 2.5_f32 } else { 2.0_f32 };
-            painter.rect_stroke(r, Rounding::same(8.0 * z.min(1.0) + 2.0), Stroke::new(w, ACCENT));
+            painter.rect_stroke(r, Rounding::ZERO, Stroke::new(w, ACCENT));
         }
     }
 
@@ -370,7 +370,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let g = painter.layout_no_wrap(tip.to_string(), FontId::proportional(12.0), ui.visuals().text_color());
             let at = Rect::from_center_size(f.center - Vec2::new(0.0, fold_r + 6.0 + g.size().y / 2.0), g.size());
             let v = ui.visuals();
-            painter.rect(at.expand2(Vec2::new(5.0, 2.0)), Rounding::same(4.0), v.window_fill, v.window_stroke);
+            painter.rect(at.expand2(Vec2::new(5.0, 2.0)), Rounding::ZERO, v.window_fill, v.window_stroke);
             painter.galley(at.min, g, Color32::PLACEHOLDER);
         }
     }
@@ -378,12 +378,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(d) = &app.topic_drag {
         if let Some(n) = drop_target.as_ref().and_then(|t| layout.node(t)) {
             let r = view.rect(&n.rect).expand(6.0);
-            painter.rect_stroke(r, Rounding::same(10.0), Stroke::new(3.0_f32, Color32::from_rgb(0x22, 0xaa, 0x55)));
+            painter.rect_stroke(r, Rounding::ZERO, Stroke::new(3.0_f32, Color32::from_rgb(0x22, 0xaa, 0x55)));
         }
         if let (Some(n), Some(t)) = (layout.node(&d.id), app.ed.topic(&d.id)) {
             let size = view.rect(&n.rect).size();
             let ghost = Rect::from_center_size(d.pos, size);
-            painter.rect(ghost, Rounding::same(6.0), ACCENT.gamma_multiply(0.25), Stroke::new(1.5_f32, ACCENT));
+            painter.rect(ghost, Rounding::ZERO, ACCENT.gamma_multiply(0.25), Stroke::new(1.5_f32, ACCENT));
             let extra = app.multi.len().saturating_sub(1);
             let label = if extra > 0 { format!("{} (+{extra})", t.title) } else { t.title.clone() };
             painter.text(d.pos, Align2::CENTER_CENTER, label, FontId::proportional(14.0 * z.max(0.7)), Color32::from_gray(20));
@@ -391,7 +391,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if let Some(r) = marquee_rect {
-        painter.rect(r, Rounding::same(2.0), ACCENT.gamma_multiply(0.12), Stroke::new(1.0_f32, ACCENT));
+        painter.rect(r, Rounding::ZERO, ACCENT.gamma_multiply(0.12), Stroke::new(1.0_f32, ACCENT));
     }
 
     // Hint for an empty-looking canvas.

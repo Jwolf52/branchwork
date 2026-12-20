@@ -11,7 +11,7 @@ use serde_json::{json, Map, Value};
 
 use crate::commands::Editor;
 use crate::model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, Topic, TopicId, TopicStyle};
-use crate::theme::THEMES;
+use crate::theme::{self, THEME_NAMES};
 
 /// What a tool returns.
 pub enum Output {
@@ -70,14 +70,11 @@ fn nullable(v: Vec<&'static str>) -> Value {
 }
 
 fn theme_names() -> Vec<&'static str> {
-    THEMES.iter().map(|t| t.name).collect()
+    THEME_NAMES.to_vec()
 }
 
 fn parse_theme(s: &str) -> Result<&'static str, String> {
-    THEMES
-        .iter()
-        .find(|t| t.name.eq_ignore_ascii_case(s))
-        .map(|t| t.name)
+    theme::canonical_name(s)
         .ok_or_else(|| format!("unknown theme {s:?}; use one of: {}", theme_names().join(", ")))
 }
 
@@ -109,6 +106,7 @@ pub fn tools() -> Vec<Value> {
         "properties": {
             "title": {"type": "string"},
             "notes": {"type": "string"},
+            "link": {"type": "string", "description": "Optional link to another map (e.g. \"[[Other Map]]\" or \"other.md\") or external URL"},
             "labels": {"type": "array", "items": {"type": "string"}},
             "collapsed": {"type": "boolean"},
             "style": style,
@@ -169,6 +167,7 @@ pub fn tools() -> Vec<Value> {
                     "id": {"type": "string"},
                     "title": {"type": "string"},
                     "notes": {"type": ["string", "null"], "description": "Empty string or null removes the notes"},
+                    "link": {"type": ["string", "null"], "description": "Link to another map (\"[[Other Map]]\", \"other.md\") or URL; empty/null removes it"},
                     "labels": {"type": "array", "items": {"type": "string"}, "description": "Replaces all labels"},
                     "collapsed": {"type": "boolean", "description": "Fold or unfold the topic's branch"},
                     "style": style,
@@ -381,6 +380,9 @@ fn topic_json(t: &Topic, depth: Option<usize>) -> Value {
     if let Some(n) = &t.notes {
         m.insert("notes".into(), json!(n));
     }
+    if let Some(l) = &t.link {
+        m.insert("link".into(), json!(l));
+    }
     if !t.labels.is_empty() {
         m.insert("labels".into(), json!(t.labels));
     }
@@ -490,6 +492,9 @@ fn build_topic(spec: &Value) -> Result<Topic, String> {
     if let Some(n) = opt_str(a, "notes")? {
         t.notes = (!n.trim().is_empty()).then(|| n.to_string());
     }
+    if let Some(l) = opt_str(a, "link")? {
+        t.link = (!l.trim().is_empty()).then(|| l.trim().to_string());
+    }
     if let Some(l) = str_list(a, "labels")? {
         t.labels = clean_labels(l);
     }
@@ -507,7 +512,7 @@ fn build_topic(spec: &Value) -> Result<Topic, String> {
         Some(_) => return Err("children must be a list of topics".into()),
     }
     for k in a.keys() {
-        if !["title", "notes", "labels", "collapsed", "style", "children"].contains(&k.as_str()) {
+        if !["title", "notes", "link", "labels", "collapsed", "style", "children"].contains(&k.as_str()) {
             return Err(format!("unknown topic field {k:?}"));
         }
     }
@@ -600,6 +605,7 @@ fn find_topics(ed: &Editor, a: &Args) -> R {
         fn go<'a>(t: &'a Topic, q: &str, si: usize, path: &mut Vec<&'a str>, hits: &mut Vec<Value>) {
             let found = t.title.to_lowercase().contains(q)
                 || t.notes.as_deref().is_some_and(|n| n.to_lowercase().contains(q))
+                || t.link.as_deref().is_some_and(|l| l.to_lowercase().contains(q))
                 || t.labels.iter().any(|l| l.to_lowercase().contains(q));
             if found {
                 hits.push(json!({"sheet": si, "id": t.id, "title": t.title, "path": path.clone()}));
@@ -666,7 +672,7 @@ fn update_topics(ed: &mut Editor, a: &Args) -> R {
             let t = root.find_mut(id).ok_or_else(|| no_topic(id))?;
             let before = t.clone();
             for k in u.keys() {
-                if !["id", "title", "notes", "labels", "collapsed", "style", "clear_style"].contains(&k.as_str()) {
+                if !["id", "title", "notes", "link", "labels", "collapsed", "style", "clear_style"].contains(&k.as_str()) {
                     return Err(format!("unknown update field {k:?}"));
                 }
             }
@@ -675,6 +681,9 @@ fn update_topics(ed: &mut Editor, a: &Args) -> R {
             }
             if u.contains_key("notes") {
                 t.notes = opt_str(u, "notes")?.filter(|n| !n.trim().is_empty()).map(str::to_string);
+            }
+            if u.contains_key("link") {
+                t.link = opt_str(u, "link")?.map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
             }
             if let Some(l) = str_list(u, "labels")? {
                 t.labels = clean_labels(l);
@@ -1046,5 +1055,26 @@ mod tests {
         assert_eq!(base64(b"fo"), "Zm8=");
         assert_eq!(base64(b"foo"), "Zm9v");
         assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn links_and_omarchy_theme_through_automation() {
+        let mut ed = Editor::default();
+        assert_eq!(ed.sheet().theme, "Omarchy");
+        let v = json_of(call(
+            &mut ed,
+            "add_topics",
+            &json!({"topics": [{"title": "Architecture", "link": "[[Architecture]]"}]}),
+        ));
+        let id = v["added"][0]["id"].as_str().unwrap().to_string();
+        assert_eq!(ed.topic(&id).unwrap().link.as_deref(), Some("[[Architecture]]"));
+        let map = json_of(call(&mut ed, "get_map", &json!({})));
+        assert!(map["topic"]["children"].as_array().unwrap().iter().any(|c| c["link"] == json!("[[Architecture]]")));
+        json_of(call(&mut ed, "update_topics", &json!({"updates": [{"id": id, "link": "https://example.com"}]})));
+        assert_eq!(ed.topic(&id).unwrap().link.as_deref(), Some("https://example.com"));
+        json_of(call(&mut ed, "update_topics", &json!({"updates": [{"id": id, "link": null}]})));
+        assert_eq!(ed.topic(&id).unwrap().link, None);
+        json_of(call(&mut ed, "update_sheet", &json!({"theme": "omarchy"})));
+        assert_eq!(ed.sheet().theme, "Omarchy");
     }
 }

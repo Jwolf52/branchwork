@@ -29,8 +29,8 @@ const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// How long one tool call may wait for the app.
 const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-const INSTRUCTIONS: &str = "Branchwork is a mind-mapping app. These tools act on the map open in the Branchwork window, \
-live: the person sees every change at once and can undo it with Ctrl+Z. \
+const INSTRUCTIONS: &str = "Branchwork is a mind-mapping app whose native file format is Markdown (.md). \
+These tools act on the map open in the Branchwork window, live: the person sees every change at once and can undo it with Ctrl+Z. \
 Start with get_document (sheets, selection, file), then get_map for topic ids. \
 Every editing tool is one undo step and changes nothing if it fails. \
 \"The selected topic\" means the selection that get_document reports. \
@@ -229,12 +229,12 @@ fn app_tools() -> Vec<Value> {
         }),
         json!({
             "name": "save",
-            "description": "Saves the map. Without a path, saves to the file it was opened from. With a path (absolute, ending in .bwmap or .xmind), saves there and keeps that as the map's file. .bwmap keeps everything; .xmind loses themes and line styles.",
-            "inputSchema": {"type": "object", "properties": {"path": path("Absolute path ending in .bwmap or .xmind")}}
+            "description": "Saves the map. Without a path, saves to the file it was opened from. With a path (absolute, ending in .md, .markdown, or .xmind), saves there and keeps that as the map's file. .md is the native full-fidelity format; .xmind loses themes and line styles.",
+            "inputSchema": {"type": "object", "properties": {"path": path("Absolute path ending in .md (native default) or .xmind")}}
         }),
         json!({
             "name": "export",
-            "description": "Writes a sheet to a file without changing which file the map is saved to. The format comes from the extension: .png .svg .pdf (pictures), .md .opml .mm .txt (outlines), .xmind or .bwmap (whole map).",
+            "description": "Writes a sheet to a file without changing which file the map is saved to. The format comes from the extension: .png .svg .pdf (pictures), .md .opml .mm .txt (outlines), or .xmind (whole map).",
             "inputSchema": {"type": "object", "required": ["path"], "properties": {
                 "path": path("Absolute path"),
                 "sheet": {"type": "integer", "minimum": 0, "description": "Default: the sheet shown"}
@@ -242,7 +242,7 @@ fn app_tools() -> Vec<Value> {
         }),
         json!({
             "name": "open_file",
-            "description": "Opens a map file (.bwmap, .xmind, .md, .opml, .mm, .txt) in the app, replacing the open map. Refused if the open map has unsaved changes, unless discard_unsaved is true.",
+            "description": "Opens a map file (.md, .markdown, .xmind, .opml, .mm, .txt, or legacy .bwmap) in the app, replacing the open map. .md files open natively for in-place editing and saving. Refused if the open map has unsaved changes, unless discard_unsaved is true.",
             "inputSchema": {"type": "object", "required": ["path"], "properties": {
                 "path": path("Absolute path"),
                 "discard_unsaved": {"type": "boolean"}
@@ -300,11 +300,11 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
             let path = match args.get("path").filter(|v| !v.is_null()) {
                 Some(_) => abs_path(args)?,
                 None => app.path.clone().ok_or(
-                    "this map has no file yet (or was imported): give a path ending in .bwmap or .xmind",
+                    "this map has no file yet (or was imported): give a path ending in .md or .xmind",
                 )?,
             };
-            if !matches!(Format::from_path(&path), Some(Format::Native | Format::XMind)) {
-                return Err("save writes .bwmap or .xmind; use export for other formats".into());
+            if !matches!(Format::from_path(&path), Some(Format::Markdown | Format::XMind)) {
+                return Err("save writes .md or .xmind; use export for other formats".into());
             }
             io::save_path(&path, &app.ed.doc, app.ed.active)?;
             app.saved_rev = app.ed.revision;
@@ -314,13 +314,19 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
         }
         "export" => {
             let path = abs_path(args)?;
-            Format::from_path(&path).ok_or("unknown file type; use .png .svg .pdf .md .opml .mm .txt .xmind or .bwmap")?;
+            let fmt = Format::from_path(&path)
+                .ok_or("unknown file type; use .png .svg .pdf .md .opml .mm .txt or .xmind")?;
             let sheet = match args.get("sheet").and_then(Value::as_u64) {
                 Some(i) if (i as usize) < app.ed.doc.sheets.len() => i as usize,
                 Some(i) => return Err(format!("there is no sheet {i}")),
                 None => app.ed.active,
             };
-            io::save_path(&path, &app.ed.doc, sheet)?;
+            if fmt == Format::Markdown && args.get("sheet").is_some() {
+                let single = bw_core::model::Document { sheets: vec![app.ed.doc.sheets[sheet].clone()] };
+                io::save_path(&path, &single, 0)?;
+            } else {
+                io::save_path(&path, &app.ed.doc, sheet)?;
+            }
             app.set_status(ctx, format!("Exported {} (by agent)", path.display()));
             Ok(json!({"exported": path.display().to_string()}))
         }

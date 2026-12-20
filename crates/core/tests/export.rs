@@ -5,9 +5,11 @@ use bw_core::io::{open_path, save_path};
 use bw_core::model::{Document, LayoutKind, Sheet, Topic};
 
 fn sheet(layout: LayoutKind) -> Sheet {
+    let mut design = Topic::new("Design");
+    design.link = Some("[[Design Spec]]".into());
     let mut root = Topic::new("Central & <topic>").with_children(vec![
         Topic::new("Research").with_children(vec![Topic::new("Papers"), Topic::new("Interviews")]),
-        Topic::new("Design"),
+        design,
         Topic::new("Build\nand ship"),
         Topic::new("Café — résumé"),
     ]);

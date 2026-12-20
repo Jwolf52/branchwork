@@ -1,17 +1,19 @@
 //! Right-hand panel: the selected topic's text, notes, labels and style,
 //! plus the sheet's layout and theme.
 
+use bw_core::io::markdown;
 use bw_core::model::{BubbleShape, Color, EdgeStyle, LayoutKind, TopicStyle};
-use bw_core::theme::{self, THEMES};
+use bw_core::theme::{self, THEME_NAMES};
 use eframe::egui::{self, CollapsingHeader, ComboBox, RichText, Slider, TextEdit};
 
-use crate::{c32, from_c32, App};
+use crate::{c32, from_c32, App, Pending};
 
 #[derive(Default)]
 pub struct Buffers {
     for_id: String,
     rev: u64,
     title: String,
+    link: String,
     notes: String,
     labels: String,
 }
@@ -67,6 +69,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.add_space(6.0);
         ui.separator();
         sheet_section(app, ui);
+        if app.vault.tree.is_some() && app.path.is_some() {
+            ui.add_space(6.0);
+            ui.separator();
+            backlinks_section(app, ui);
+        }
     });
 }
 
@@ -78,9 +85,14 @@ fn topic_section(app: &mut App, ui: &mut egui::Ui) {
     if b.for_id != id || b.rev != app.ed.revision {
         b.for_id = id.clone();
         b.title = t.title.clone();
+        b.link = t.link.clone().unwrap_or_default();
         b.notes = t.notes.clone().unwrap_or_default();
         b.labels = t.labels.join(", ");
     }
+
+    let ctx = ui.ctx().clone();
+    let mut follow_target: Option<String> = None;
+    let mut open_picker = false;
 
     if ids.len() > 1 {
         ui.heading(format!("{} topics", ids.len()));
@@ -91,6 +103,26 @@ fn topic_section(app: &mut App, ui: &mut egui::Ui) {
             if ui.add(TextEdit::multiline(&mut b.title).desired_rows(1).desired_width(f32::INFINITY)).changed() {
                 app.ed.set_title(&id, &b.title);
             }
+            ui.label("Link (map or URL)");
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 78.0).max(60.0);
+                if ui
+                    .add(TextEdit::singleline(&mut b.link).desired_width(w).hint_text("[[Other Map]] or https://…"))
+                    .changed()
+                {
+                    app.ed.set_link(&id, &b.link);
+                }
+                if ui
+                    .add_enabled(!b.link.trim().is_empty(), egui::Button::new("↗"))
+                    .on_hover_text("Open linked map or URL (Ctrl+Enter)")
+                    .clicked()
+                {
+                    follow_target = Some(b.link.trim().to_string());
+                }
+                if ui.button("Map…").on_hover_text("Pick a map from the vault (Ctrl+L)").clicked() {
+                    open_picker = true;
+                }
+            });
             ui.label("Notes");
             if ui
                 .add(
@@ -100,6 +132,21 @@ fn topic_section(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.ed.set_notes(&id, &b.notes);
             }
+            let note_links = markdown::extract_inline_links(&b.notes);
+            if !note_links.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("Links:");
+                    for nl in note_links {
+                        if ui
+                            .small_button(format!("↗ {}", nl.label))
+                            .on_hover_text(&nl.target)
+                            .clicked()
+                        {
+                            follow_target = Some(nl.target);
+                        }
+                    }
+                });
+            }
             ui.label("Labels");
             if ui
                 .add(TextEdit::singleline(&mut b.labels).desired_width(f32::INFINITY).hint_text("comma, separated"))
@@ -108,6 +155,12 @@ fn topic_section(app: &mut App, ui: &mut egui::Ui) {
                 app.ed.set_labels(&id, b.labels.split(',').map(str::to_string).collect());
             }
         });
+    }
+    if open_picker {
+        app.vault.open_link_picker(id.clone());
+    }
+    if let Some(target) = follow_target {
+        app.follow_link(&ctx, &target);
     }
     app.inspector.rev = app.ed.revision;
 
@@ -218,10 +271,10 @@ fn sheet_controls(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     let mut new_theme = None;
-    ComboBox::from_label("Theme").selected_text(&theme_name).show_ui(ui, |ui| {
-        for t in THEMES {
-            if ui.selectable_label(theme_name == t.name, t.name).clicked() {
-                new_theme = Some(t.name);
+    ComboBox::from_label("Theme").selected_text(theme::display_label(&theme_name)).show_ui(ui, |ui| {
+        for &name in THEME_NAMES {
+            if ui.selectable_label(theme_name.eq_ignore_ascii_case(name), theme::display_label(name)).clicked() {
+                new_theme = Some(name);
             }
         }
     });
@@ -247,4 +300,34 @@ fn sheet_controls(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     let n = app.ed.root().count();
     ui.weak(format!("{n} topic{}", if n == 1 { "" } else { "s" }));
+}
+
+fn backlinks_section(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    let bl = app.vault.backlinks.clone();
+    let title = format!("Backlinks ({})", bl.len());
+    CollapsingHeader::new(RichText::new(title).strong()).id_salt("sec_backlinks").default_open(true).show(ui, |ui| {
+        if bl.is_empty() {
+            ui.weak("No other maps in this vault link here.");
+            return;
+        }
+        let mut open = None;
+        for item in bl {
+            let label = if item.count > 1 {
+                format!("↗ {} ({})", item.display_name, item.count)
+            } else {
+                format!("↗ {}", item.display_name)
+            };
+            if ui
+                .selectable_label(false, label)
+                .on_hover_text(&item.rel_path)
+                .clicked()
+            {
+                open = Some(item.source);
+            }
+        }
+        if let Some(path) = open {
+            app.guard(&ctx, Pending::OpenPath { path, heading: None });
+        }
+    });
 }

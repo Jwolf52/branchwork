@@ -8,18 +8,23 @@ mod inspector;
 mod keys;
 mod mcp;
 mod menus;
+mod omarchy;
 mod outline;
 mod pinch;
 mod settings;
+mod vault_panel;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bw_core::model::{Color, Topic, TopicId};
+use bw_core::theme::OmarchyPalette;
+use bw_core::vault::{self, LinkTarget};
 use bw_core::Editor;
-use eframe::egui::{self, Color32, ThemePreference, Vec2};
+use eframe::egui::{self, Color32, Vec2};
 
-use settings::Settings;
+use settings::{Settings, UiTheme};
+use vault_panel::VaultPrompt;
 
 /// Window and taskbar icon (made by `cargo run -p bw-core --example make_icon`).
 fn icon() -> egui::IconData {
@@ -52,11 +57,25 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| {
             let settings = Settings::load();
-            apply_style(&cc.egui_ctx);
-            cc.egui_ctx.set_theme(settings.theme);
+            let (omarchy_palette, omarchy_watcher) = omarchy::OmarchyWatcher::start(&cc.egui_ctx);
+            omarchy::apply_style(&cc.egui_ctx, settings.theme, &omarchy_palette);
+
+            let mut vault_state = vault_panel::VaultState::default();
+            if let Some(v) = settings.vault.clone().filter(|p| p.is_dir()) {
+                vault_state.open_vault(v);
+            } else if let Some(v) = start_file.as_deref().and_then(vault::find_enclosing_vault) {
+                vault_state.open_vault(v);
+            } else if let Some(active_obs) = vault_state.discovered.iter().find(|v| v.open).cloned() {
+                vault_state.open_vault(active_obs.path);
+            }
+
             let mut app = App {
                 ui_theme: settings.theme,
+                omarchy: omarchy_palette,
+                omarchy_watcher: Some(omarchy_watcher),
                 show_inspector: settings.inspector_open,
+                show_vault_panel: settings.vault_panel_open,
+                vault: vault_state,
                 saved_settings: settings,
                 pinch: pinch::Pinch::start(cc),
                 mcp: mcp::Server::start(&cc.egui_ctx),
@@ -110,7 +129,8 @@ pub struct TopicDrag {
 pub enum Pending {
     New,
     Open,
-    OpenPath(PathBuf),
+    OpenPath { path: PathBuf, heading: Option<String> },
+    HistoryMove { delta: isize },
     Quit,
 }
 
@@ -130,7 +150,10 @@ pub struct App {
     pub marquee: Option<egui::Pos2>,
     /// Dragging the central topic pans the map.
     pub pan_drag: bool,
-    pub ui_theme: ThemePreference,
+    pub ui_theme: UiTheme,
+    /// Live Omarchy desktop palette & Hyprland rounding.
+    pub omarchy: OmarchyPalette,
+    pub omarchy_watcher: Option<omarchy::OmarchyWatcher>,
     /// Touchpad pinch listener (Wayland only).
     pub pinch: Option<pinch::Pinch>,
     pub saved_settings: Settings,
@@ -148,6 +171,8 @@ pub struct App {
     pub topic_drag: Option<TopicDrag>,
     pub clipboard: Option<Topic>,
     pub show_inspector: bool,
+    pub show_vault_panel: bool,
+    pub vault: vault_panel::VaultState,
     pub status: Option<(String, f64)>,
     pub error: Option<String>,
     pub pending: Option<Pending>,
@@ -180,7 +205,9 @@ impl Default for App {
             multi: Vec::new(),
             marquee: None,
             pan_drag: false,
-            ui_theme: ThemePreference::Dark,
+            ui_theme: UiTheme::Omarchy,
+            omarchy: OmarchyPalette::default(),
+            omarchy_watcher: None,
             pinch: None,
             saved_settings: Settings::default(),
             editing: None,
@@ -196,6 +223,8 @@ impl Default for App {
             topic_drag: None,
             clipboard: None,
             show_inspector: true,
+            show_vault_panel: true,
+            vault: vault_panel::VaultState::default(),
             status: None,
             error: None,
             pending: None,
@@ -222,59 +251,21 @@ pub fn from_c32(c: Color32) -> Color {
     Color { r, g, b, a }
 }
 
-pub const ACCENT: Color32 = Color32::from_rgb(0xe6, 0x8e, 0x0d);
-
-/// Square corners in both modes, and Matte Black–style near-black panels in
-/// dark mode, to sit in with an Omarchy desktop.
-fn apply_style(ctx: &egui::Context) {
-    use egui::{Rounding, Stroke, Theme};
-    let rgb = |hex: u32| Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8);
-    for theme in [Theme::Dark, Theme::Light] {
-        ctx.style_mut_of(theme, |s| {
-            let v = &mut s.visuals;
-            v.window_rounding = Rounding::ZERO;
-            v.menu_rounding = Rounding::ZERO;
-            let w = &mut v.widgets;
-            for state in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
-                state.rounding = Rounding::ZERO;
-            }
-            v.hyperlink_color = ACCENT;
-        });
-    }
-    ctx.style_mut_of(Theme::Dark, |s| {
-        let v = &mut s.visuals;
-        v.panel_fill = rgb(0x121212);
-        v.window_fill = rgb(0x121212);
-        v.window_stroke = Stroke::new(1.0_f32, rgb(0x333333));
-        v.extreme_bg_color = rgb(0x090909);
-        v.faint_bg_color = rgb(0x181818);
-        v.code_bg_color = rgb(0x1e1e1e);
-        v.selection.bg_fill = rgb(0x5c3d10);
-        v.selection.stroke = Stroke::new(1.0_f32, rgb(0xf2f2f2));
-        v.text_cursor.stroke.color = ACCENT;
-        let w = &mut v.widgets;
-        w.noninteractive.bg_fill = rgb(0x121212);
-        w.noninteractive.weak_bg_fill = rgb(0x121212);
-        w.noninteractive.bg_stroke = Stroke::new(1.0_f32, rgb(0x2a2a2a));
-        w.noninteractive.fg_stroke = Stroke::new(1.0_f32, rgb(0xbebebe));
-        for (state, fill, border) in [
-            (&mut w.inactive, 0x1e1e1e, 0x1e1e1e),
-            (&mut w.hovered, 0x2a2a2a, 0x555555),
-            (&mut w.active, 0x333333, 0xe68e0d),
-            (&mut w.open, 0x1e1e1e, 0x333333),
-        ] {
-            state.bg_fill = rgb(fill);
-            state.weak_bg_fill = rgb(fill);
-            state.bg_stroke = Stroke::new(1.0_f32, rgb(border));
-        }
-        w.inactive.fg_stroke = Stroke::new(1.0_f32, rgb(0xbebebe));
-        w.hovered.fg_stroke = Stroke::new(1.5_f32, rgb(0xeaeaea));
-        w.active.fg_stroke = Stroke::new(2.0_f32, rgb(0xeaeaea));
-    });
-}
 pub const TITLE_EDIT_ID: &str = "bw-title-edit";
 
 impl App {
+    pub fn accent(&self) -> Color32 {
+        omarchy::accent_color(self.ui_theme, &self.omarchy)
+    }
+
+    pub fn modal_open(&self) -> bool {
+        self.pending.is_some()
+            || self.error.is_some()
+            || self.vault.prompt.is_some()
+            || self.vault.quick_switcher.is_some()
+            || self.vault.link_picker.is_some()
+    }
+
     pub fn dirty(&self) -> bool {
         self.ed.revision != self.saved_rev
     }
@@ -407,6 +398,83 @@ impl App {
         self.fix_selection();
     }
 
+    /// Resolves and opens a topic link (another map, a heading in this map, or an external URL).
+    pub fn follow_link(&mut self, ctx: &egui::Context, raw: &str) {
+        let Some(target) = vault::resolve_link(raw, self.path.as_deref(), self.vault.root(), &self.vault.files) else {
+            self.set_status(ctx, "Could not resolve link (open a vault or save this map first)");
+            return;
+        };
+        match target {
+            LinkTarget::ExternalUrl(url) => self.open_external_url(ctx, &url),
+            LinkTarget::InMapHeading(heading) => {
+                if !self.jump_to_heading(&heading) {
+                    self.set_status(ctx, format!("No topic matching \"{heading}\""));
+                }
+            }
+            LinkTarget::MapFile { path, heading, exists } => {
+                if exists {
+                    if self.path.as_deref() == Some(path.as_path()) {
+                        if let Some(h) = heading {
+                            if !self.jump_to_heading(&h) {
+                                self.set_status(ctx, format!("No topic matching \"{h}\""));
+                            }
+                        }
+                    } else {
+                        self.guard(ctx, Pending::OpenPath { path, heading });
+                    }
+                } else {
+                    self.vault.prompt = Some(VaultPrompt::CreateLinkedMap { path, heading });
+                }
+            }
+        }
+    }
+
+    /// Jumps to and selects a topic matching `heading` (searching active sheet first, then all sheets).
+    pub fn jump_to_heading(&mut self, heading: &str) -> bool {
+        if let Some(id) = vault::find_topic_by_title(self.ed.root(), heading) {
+            self.select(id);
+            return true;
+        }
+        for i in 0..self.ed.doc.sheets.len() {
+            if i == self.ed.active {
+                continue;
+            }
+            if let Some(id) = vault::find_topic_by_title(&self.ed.doc.sheets[i].root, heading) {
+                self.ed.select_sheet(i);
+                self.select(id);
+                self.fit_pending = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn open_external_url(&mut self, ctx: &egui::Context, url: &str) {
+        let res = if cfg!(target_os = "macos") {
+            std::process::Command::new("open").arg(url).spawn()
+        } else if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn()
+        } else {
+            std::process::Command::new("xdg-open").arg(url).spawn()
+        };
+        match res {
+            Ok(_) => self.set_status(ctx, format!("Opened {url}")),
+            Err(e) => self.error = Some(format!("Could not open {url}:\n{e}")),
+        }
+    }
+
+    pub fn navigate_back(&mut self, ctx: &egui::Context) {
+        if self.vault.can_back() {
+            self.guard(ctx, Pending::HistoryMove { delta: -1 });
+        }
+    }
+
+    pub fn navigate_forward(&mut self, ctx: &egui::Context) {
+        if self.vault.can_forward() {
+            self.guard(ctx, Pending::HistoryMove { delta: 1 });
+        }
+    }
+
     fn update_title(&mut self, ctx: &egui::Context) {
         let name = self
             .path
@@ -422,14 +490,19 @@ impl App {
         }
     }
 
-    /// Light, dark, or follow the system, for the menus and panels.
-    pub fn set_ui_theme(&mut self, ctx: &egui::Context, theme: ThemePreference) {
+    /// Follow Omarchy, system, light, or dark for the menus and panels.
+    pub fn set_ui_theme(&mut self, ctx: &egui::Context, theme: UiTheme) {
         self.ui_theme = theme;
-        ctx.set_theme(theme);
+        omarchy::apply_style(ctx, theme, &self.omarchy);
     }
 
     fn save_settings_if_changed(&mut self, _ctx: &egui::Context) {
-        let now = Settings { theme: self.ui_theme, inspector_open: self.show_inspector };
+        let now = Settings {
+            theme: self.ui_theme,
+            inspector_open: self.show_inspector,
+            vault_panel_open: self.show_vault_panel,
+            vault: self.vault.root().map(PathBuf::from),
+        };
         if now != self.saved_settings {
             now.save();
             self.saved_settings = now;
@@ -488,7 +561,19 @@ impl App {
         match action {
             Pending::New => self.new_doc(),
             Pending::Open => self.open_dialog(ctx),
-            Pending::OpenPath(p) => self.open_file(p),
+            Pending::OpenPath { path, heading } => self.open_file_at(path, heading),
+            Pending::HistoryMove { delta } => {
+                let target = if delta < 0 {
+                    self.vault.peek_back().map(|p| (p, self.vault.history_pos.unwrap() - 1))
+                } else {
+                    self.vault.peek_forward().map(|p| (p, self.vault.history_pos.unwrap() + 1))
+                };
+                if let Some((path, new_pos)) = target {
+                    self.vault.history_pos = Some(new_pos);
+                    self.vault.navigating_history = true;
+                    self.open_file_at(path, None);
+                }
+            }
             Pending::Quit => {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -502,6 +587,9 @@ impl eframe::App for App {
         // Stop reading winit's Wayland connection before it closes.
         if let Some(p) = &mut self.pinch {
             p.stop();
+        }
+        if let Some(w) = &self.omarchy_watcher {
+            w.stop();
         }
         if let Some(s) = &self.mcp {
             s.stop();
@@ -537,25 +625,38 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Apply live Omarchy theme / Hyprland rounding updates immediately.
+        if let Some(next_palette) = self.omarchy_watcher.as_ref().and_then(|w| w.poll()) {
+            self.omarchy = next_palette;
+            omarchy::apply_style(ctx, self.ui_theme, &self.omarchy);
+        }
+
         self.poll_file_dialog(ctx);
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.pending = Some(Pending::Quit);
         }
         if let Some(path) = ctx.input(|i| i.raw.dropped_files.first().and_then(|f| f.path.clone())) {
-            self.guard(ctx, Pending::OpenPath(path));
+            if path.is_dir() {
+                self.vault.open_vault(path);
+                self.show_vault_panel = true;
+            } else {
+                self.guard(ctx, Pending::OpenPath { path, heading: None });
+            }
         }
 
         mcp::Server::process(self, ctx);
         self.fix_selection();
-        if self.pending.is_none() && self.error.is_none() {
+        if !self.modal_open() {
             keys::handle(self, ctx);
         }
         self.tabs.clear();
         self.fix_selection();
+        self.vault.refresh_backlinks_if_needed(self.path.as_deref());
 
         menus::top_bar(self, ctx);
         menus::bottom_bar(self, ctx);
+        vault_panel::show_sidebar(self, ctx);
         if self.show_inspector {
             egui::SidePanel::right("inspector").resizable(true).default_width(270.0).show(ctx, |ui| {
                 inspector::show(self, ui);
@@ -582,6 +683,7 @@ impl eframe::App for App {
             }
         }
         self.modals(ctx);
+        vault_panel::show_modals(self, ctx);
         self.update_title(ctx);
         self.save_settings_if_changed(ctx);
         self.text_focus = ctx.wants_keyboard_input();

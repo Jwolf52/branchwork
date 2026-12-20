@@ -2,16 +2,17 @@
 //! selection box), dragging topics, fold buttons, panning, zooming and
 //! editing titles inside their bubbles.
 
-use bw_core::layout::{junction, layout_sheet, Layout, Measure, Side};
+use bw_core::layout::{junction, layout_sheet, link_badge_rect, Layout, Measure, Side, LINK_BADGE_PAD};
 use bw_core::model::{LayoutKind, TopicId};
 use bw_core::scene::{self, Shape, LINE_HEIGHT};
 use bw_core::theme;
+use bw_core::vault::{self, LinkTarget};
 use eframe::egui::{
     self, epaint::CubicBezierShape, text::CCursor, text::CCursorRange, Align, Align2, Color32, CursorIcon, FontId,
     Key, Margin, Modifiers, PointerButton, Pos2, Rect, Rounding, Sense, Stroke, Vec2,
 };
 
-use crate::{c32, App, Area, TopicDrag, ACCENT, TITLE_EDIT_ID};
+use crate::{c32, App, Area, TopicDrag, TITLE_EDIT_ID};
 
 const MIN_ZOOM: f32 = 0.1;
 const MAX_ZOOM: f32 = 4.0;
@@ -62,6 +63,42 @@ struct Fold {
     color: Color32,
 }
 
+/// Clickable `↗` badge on a topic that links to another map or URL.
+struct LinkBadge {
+    rect: Rect,
+    link: String,
+}
+
+fn link_badges(app: &App, layout: &Layout, view: &View) -> Vec<LinkBadge> {
+    layout
+        .nodes
+        .iter()
+        .filter_map(|n| {
+            let t = app.ed.topic(&n.id)?;
+            let link = t.effective_link()?;
+            let rect = view.rect(&link_badge_rect(n.rect, !t.labels.is_empty()));
+            Some(LinkBadge { rect, link })
+        })
+        .collect()
+}
+
+fn link_tooltip(app: &App, raw: &str) -> String {
+    match vault::resolve_link(raw, app.path.as_deref(), app.vault.root(), &app.vault.files) {
+        Some(LinkTarget::ExternalUrl(url)) => format!("Open URL: {url}"),
+        Some(LinkTarget::InMapHeading(h)) => format!("Jump to topic: #{h}"),
+        Some(LinkTarget::MapFile { path, heading, exists }) => {
+            let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let suffix = heading.map(|h| format!(" → #{h}")).unwrap_or_default();
+            if exists {
+                format!("Open map: {name}{suffix}")
+            } else {
+                format!("Create & open: {name}{suffix}")
+            }
+        }
+        None => format!("Link: {raw}"),
+    }
+}
+
 fn fit(app: &mut App, layout: &Layout, canvas: Rect) {
     let b = layout.bounds.expand(40.0);
     let zoom = (canvas.width() / b.w).min(canvas.height() / b.h).clamp(MIN_ZOOM, 1.2);
@@ -96,11 +133,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let folds = fold_buttons(app, &layout, &view, hover);
     let fold_r = fold_radius(view.zoom);
     let fold_at = |p: Pos2| folds.iter().find(|f| f.visible && p.distance(f.center) <= fold_r + 3.0).map(|f| f.id.clone());
+    let badges = link_badges(app, &layout, &view);
+    let badge_at = |p: Pos2| badges.iter().find(|b| b.rect.expand(3.0).contains(p)).map(|b| b.link.clone());
 
     if resp.clicked() || resp.secondary_clicked() || resp.double_clicked() {
         app.area = Area::Map;
         let p = resp.interact_pointer_pos();
         let fold = p.and_then(fold_at);
+        let badge_link = if resp.clicked() { p.and_then(badge_at) } else { None };
         if let Some(id) = fold {
             if resp.clicked() {
                 app.end_edit(&ctx, true);
@@ -112,6 +152,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.reveal_map = false;
                 }
             }
+        } else if let Some(link) = badge_link {
+            app.end_edit(&ctx, true);
+            app.follow_link(&ctx, &link);
         } else {
             match p.and_then(hit_at) {
                 Some(id) => {
@@ -151,8 +194,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // root or the background... root pans, background draws a selection box.
     if resp.drag_started_by(PointerButton::Primary) {
         if let Some(origin) = ctx.input(|i| i.pointer.press_origin()) {
-            if fold_at(origin).is_some() {
-                // a press on a fold button that moved a little: ignore
+            if fold_at(origin).is_some() || badge_at(origin).is_some() {
+                // a press on a fold or link button that moved a little: ignore
             } else if let Some(id) = hit_at(origin) {
                 if id == root_id {
                     app.pan_drag = true;
@@ -238,7 +281,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             app.cam.offset += scroll;
             app.auto_fit = false;
         }
-        if app.topic_drag.is_none() && hover.and_then(fold_at).is_some() {
+        if app.topic_drag.is_none() && (hover.and_then(fold_at).is_some() || hover.and_then(badge_at).is_some()) {
             ctx.set_cursor_icon(CursorIcon::PointingHand);
         }
     }
@@ -272,6 +315,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let view = View { center: canvas.center(), offset: app.cam.offset, zoom: app.cam.zoom };
     // Positions may have moved with the camera.
     let folds = fold_buttons(app, &layout, &view, hover);
+    let badges = link_badges(app, &layout, &view);
+    let accent = app.accent();
 
     // The title being edited is drawn by the text editor, not the scene.
     let editing_map = app.editing.as_ref().filter(|e| e.area == Area::Map).and_then(|e| {
@@ -341,11 +386,30 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     // Selection outlines: the main selected topic slightly stronger.
+    let sel_rounding = Rounding::same((app.omarchy.rounding.min(8)) as f32);
     for id in app.selection() {
         if let Some(n) = layout.node(&id) {
             let r = view.rect(&n.rect).expand(4.0);
             let w = if id == app.selected { 2.5_f32 } else { 2.0_f32 };
-            painter.rect_stroke(r, Rounding::ZERO, Stroke::new(w, ACCENT));
+            painter.rect_stroke(r, sel_rounding, Stroke::new(w, accent));
+        }
+    }
+
+    // Hover feedback + tooltip for clickable link badges.
+    if app.topic_drag.is_none() {
+        if let Some(p) = hover {
+            if let Some(b) = badges.iter().find(|b| b.rect.expand(3.0).contains(p)) {
+                painter.rect_stroke(b.rect.expand(1.5), Rounding::same(3.0), Stroke::new(1.8_f32, accent));
+                let tip = link_tooltip(app, &b.link);
+                let g = painter.layout_no_wrap(tip, FontId::proportional(12.0), ui.visuals().text_color());
+                let at = Rect::from_center_size(
+                    Pos2::new(b.rect.center().x, b.rect.top() - 8.0 - g.size().y / 2.0),
+                    g.size(),
+                );
+                let v = ui.visuals();
+                painter.rect(at.expand2(Vec2::new(5.0, 2.0)), v.window_rounding, v.window_fill, v.window_stroke);
+                painter.galley(at.min, g, Color32::PLACEHOLDER);
+            }
         }
     }
 
@@ -356,7 +420,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if f.collapsed {
             // The scene already draws the hidden-count badge here; highlight it.
             if hot {
-                painter.circle_stroke(f.center, fold_r + 2.0, Stroke::new(2.0_f32, ACCENT));
+                painter.circle_stroke(f.center, fold_r + 2.0, Stroke::new(2.0_f32, accent));
             }
         } else {
             let fill = if hot { f.color } else { bg };
@@ -370,7 +434,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let g = painter.layout_no_wrap(tip.to_string(), FontId::proportional(12.0), ui.visuals().text_color());
             let at = Rect::from_center_size(f.center - Vec2::new(0.0, fold_r + 6.0 + g.size().y / 2.0), g.size());
             let v = ui.visuals();
-            painter.rect(at.expand2(Vec2::new(5.0, 2.0)), Rounding::ZERO, v.window_fill, v.window_stroke);
+            painter.rect(at.expand2(Vec2::new(5.0, 2.0)), v.window_rounding, v.window_fill, v.window_stroke);
             painter.galley(at.min, g, Color32::PLACEHOLDER);
         }
     }
@@ -378,20 +442,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(d) = &app.topic_drag {
         if let Some(n) = drop_target.as_ref().and_then(|t| layout.node(t)) {
             let r = view.rect(&n.rect).expand(6.0);
-            painter.rect_stroke(r, Rounding::ZERO, Stroke::new(3.0_f32, Color32::from_rgb(0x22, 0xaa, 0x55)));
+            painter.rect_stroke(r, sel_rounding, Stroke::new(3.0_f32, c32(app.omarchy.green)));
         }
         if let (Some(n), Some(t)) = (layout.node(&d.id), app.ed.topic(&d.id)) {
             let size = view.rect(&n.rect).size();
             let ghost = Rect::from_center_size(d.pos, size);
-            painter.rect(ghost, Rounding::ZERO, ACCENT.gamma_multiply(0.25), Stroke::new(1.5_f32, ACCENT));
+            painter.rect(ghost, sel_rounding, accent.gamma_multiply(0.25), Stroke::new(1.5_f32, accent));
             let extra = app.multi.len().saturating_sub(1);
             let label = if extra > 0 { format!("{} (+{extra})", t.title) } else { t.title.clone() };
-            painter.text(d.pos, Align2::CENTER_CENTER, label, FontId::proportional(14.0 * z.max(0.7)), Color32::from_gray(20));
+            painter.text(d.pos, Align2::CENTER_CENTER, label, FontId::proportional(14.0 * z.max(0.7)), ui.visuals().text_color());
         }
     }
 
     if let Some(r) = marquee_rect {
-        painter.rect(r, Rounding::ZERO, ACCENT.gamma_multiply(0.12), Stroke::new(1.0_f32, ACCENT));
+        painter.rect(r, Rounding::ZERO, accent.gamma_multiply(0.12), Stroke::new(1.0_f32, accent));
     }
 
     // Hint for an empty-looking canvas.
@@ -413,7 +477,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let th = theme::by_name(&app.ed.sheet().theme);
                 let res = th.resolve(&t.style, n.depth, n.branch);
                 let label_h = if t.labels.is_empty() { 0.0 } else { 18.0 };
-                let center = view.to_screen(n.rect.cx(), n.rect.y + (n.rect.h - label_h) / 2.0);
+                let cx = if t.has_link() { n.rect.cx() - LINK_BADGE_PAD * 0.45 } else { n.rect.cx() };
+                let center = view.to_screen(cx, n.rect.y + (n.rect.h - label_h) / 2.0);
                 let px = (res.font_size * z).max(9.0);
                 let buf = &app.editing.as_ref().unwrap().buf;
                 let (tw, th_) = EguiMeasure(&ctx).measure(if buf.is_empty() { " " } else { buf }, px, false);
@@ -509,6 +574,16 @@ pub fn topic_menu(app: &mut App, ui: &mut egui::Ui) {
         app.begin_edit(id.clone(), app.area, None);
         ui.close_menu();
     }
+    if let Some(link) = app.ed.topic(&id).and_then(|t| t.effective_link()) {
+        if ui.button("Open linked map / URL\tCtrl+Enter").clicked() {
+            app.follow_link(&ctx, &link);
+            ui.close_menu();
+        }
+    }
+    if ui.button("Link to map or URL…\tCtrl+L").clicked() {
+        app.vault.open_link_picker(id.clone());
+        ui.close_menu();
+    }
     let has_kids = app.selection().iter().any(|s| app.ed.topic(s).is_some_and(|t| !t.children.is_empty()));
     if ui.add_enabled(has_kids, egui::Button::new("Fold / unfold\tSpace")).clicked() {
         crate::keys::toggle_fold(app);
@@ -558,6 +633,7 @@ pub fn title_editor(app: &mut App, ui: &mut egui::Ui, place: Option<Rect>, font:
     // then add a subtopic / indent as if not editing.
     let tab = app.edit_tab.take();
 
+    let accent = app.accent();
     let Some(e) = app.editing.as_mut() else { return };
     let width = place.map(|r| r.width()).unwrap_or(ui.available_width());
     let mut te = egui::TextEdit::multiline(&mut e.buf).id(te_id).font(font).desired_rows(1).desired_width(width);
@@ -572,7 +648,7 @@ pub fn title_editor(app: &mut App, ui: &mut egui::Ui, place: Option<Rect>, font:
                 // Caret and selection that show up on the bubble's own colours.
                 let v = ui.visuals_mut();
                 v.text_cursor.stroke.color = text;
-                v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
+                v.selection.bg_fill = accent.gamma_multiply(0.35);
                 v.selection.stroke.color = text;
                 match place {
                     Some(rect) => ui.put(rect, te),

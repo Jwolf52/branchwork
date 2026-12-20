@@ -12,6 +12,7 @@ use crate::{App, Pending};
 /// What to do when a background file dialog closes with a chosen path.
 enum DialogKind {
     Open,
+    OpenVault,
     SaveAs { after: Option<Pending> },
     Export(ExportKind),
 }
@@ -31,7 +32,6 @@ pub enum ExportKind {
     Png,
     Svg,
     Pdf,
-    Markdown,
     Opml,
     FreeMind,
     Text,
@@ -39,11 +39,10 @@ pub enum ExportKind {
 }
 
 impl ExportKind {
-    pub const ALL: [ExportKind; 8] = [
+    pub const ALL: [ExportKind; 7] = [
         ExportKind::Png,
         ExportKind::Svg,
         ExportKind::Pdf,
-        ExportKind::Markdown,
         ExportKind::Opml,
         ExportKind::FreeMind,
         ExportKind::Text,
@@ -54,7 +53,6 @@ impl ExportKind {
             ExportKind::Png => "PNG image…",
             ExportKind::Svg => "SVG image…",
             ExportKind::Pdf => "PDF…",
-            ExportKind::Markdown => "Markdown outline…",
             ExportKind::Opml => "OPML outline…",
             ExportKind::FreeMind => "FreeMind (.mm)…",
             ExportKind::Text => "Indented text…",
@@ -66,7 +64,6 @@ impl ExportKind {
             ExportKind::Png => ("PNG image", "png"),
             ExportKind::Svg => ("SVG image", "svg"),
             ExportKind::Pdf => ("PDF document", "pdf"),
-            ExportKind::Markdown => ("Markdown", "md"),
             ExportKind::Opml => ("OPML", "opml"),
             ExportKind::FreeMind => ("FreeMind map", "mm"),
             ExportKind::Text => ("Text", "txt"),
@@ -152,10 +149,17 @@ impl App {
         let Some(p) = result else { return };
         match dialog.kind {
             DialogKind::Open => self.open_file(p),
+            DialogKind::OpenVault => {
+                self.vault.open_vault(p);
+                self.show_vault_panel = true;
+                if let Some(cur) = self.path.clone() {
+                    self.vault.reveal_file(&cur);
+                }
+            }
             DialogKind::SaveAs { after } => {
                 let p = match Format::from_path(&p) {
-                    Some(Format::Native | Format::XMind) => p,
-                    _ => with_ext(p, "bwmap"),
+                    Some(Format::Markdown | Format::XMind) => p,
+                    _ => with_ext(p, "md"),
                 };
                 if self.write_to(ctx, p.clone()) {
                     self.path = Some(p);
@@ -182,29 +186,44 @@ impl App {
         }
         let mut d = rfd::FileDialog::new()
             .add_filter("All supported", io::OPEN_EXTENSIONS)
-            .add_filter("Branchwork map", &["bwmap"])
+            .add_filter("Markdown map", &["md", "markdown"])
             .add_filter("XMind map", &["xmind"])
-            .add_filter("Markdown", &["md", "markdown"])
             .add_filter("OPML", &["opml"])
             .add_filter("FreeMind / Freeplane", &["mm"])
-            .add_filter("Indented text", &["txt"]);
-        if let Some(dir) = start_dir(&self.path) {
+            .add_filter("Indented text", &["txt"])
+            .add_filter("Legacy Branchwork (.bwmap)", &["bwmap"]);
+        if let Some(dir) = start_dir(&self.path).or_else(|| self.vault.root().map(Path::to_path_buf)) {
             d = d.set_directory(dir);
         }
         self.spawn_dialog(ctx, DialogKind::Open, move || d.pick_file());
     }
 
+    pub fn open_vault_dialog(&mut self, ctx: &egui::Context) {
+        if self.file_dialog.is_some() {
+            return;
+        }
+        let mut d = rfd::FileDialog::new();
+        if let Some(dir) = self.vault.root().map(Path::to_path_buf).or_else(|| start_dir(&self.path)) {
+            d = d.set_directory(dir);
+        }
+        self.spawn_dialog(ctx, DialogKind::OpenVault, move || d.pick_folder());
+    }
+
     pub fn open_file(&mut self, path: PathBuf) {
+        self.open_file_at(path, None);
+    }
+
+    pub fn open_file_at(&mut self, path: PathBuf, heading: Option<String>) {
         match io::open_path(&path) {
             Ok(doc) => {
                 self.ed.load(doc);
-                // Save goes back to the same file only for Branchwork maps and
-                // .xmind files Branchwork wrote. Anything else (XMind's own
-                // files, outlines) is treated as an import: Save asks for a new
-                // name, so features Branchwork doesn't keep (relationships,
-                // images, icons...) are never lost from the original.
+                // Save goes back to the same file for Markdown maps (Branchwork's
+                // native format) and .xmind files Branchwork wrote. Anything else
+                // (XMind's own files, OPML, FreeMind, legacy .bwmap) is treated as
+                // an import: Save asks for a new .md file, so the original is left
+                // untouched.
                 let in_place = match Format::from_path(&path) {
-                    Some(Format::Native) => true,
+                    Some(Format::Markdown) => true,
                     Some(Format::XMind) => {
                         std::fs::read(&path).map(|b| io::xmind::created_by_branchwork(&b)).unwrap_or(false)
                     }
@@ -213,6 +232,17 @@ impl App {
                 self.import_name = path.file_stem().map(|s| s.to_string_lossy().to_string());
                 self.path = in_place.then_some(path.clone());
                 self.reset_view_state();
+                if self.vault.tree.is_none() {
+                    if let Some(v) = bw_core::vault::find_enclosing_vault(&path) {
+                        self.vault.open_vault(v);
+                    }
+                }
+                self.vault.reveal_file(&path);
+                self.vault.record_visit(path.clone());
+                self.vault.invalidate_backlinks();
+                if let Some(h) = heading {
+                    let _ = self.jump_to_heading(&h);
+                }
                 if !in_place {
                     // An import is new, unsaved work.
                     self.saved_rev = self.ed.revision.wrapping_sub(1);
@@ -257,11 +287,13 @@ impl App {
             return;
         }
         self.end_edit(ctx, true);
+        let base = stem(&self.path, &self.import_name);
+        let base = base.strip_suffix(".md").unwrap_or(&base);
         let mut d = rfd::FileDialog::new()
-            .add_filter("Branchwork map", &["bwmap"])
+            .add_filter("Markdown map", &["md"])
             .add_filter("XMind map", &["xmind"])
-            .set_file_name(format!("{}.bwmap", stem(&self.path, &self.import_name)));
-        if let Some(dir) = start_dir(&self.path) {
+            .set_file_name(format!("{base}.md"));
+        if let Some(dir) = start_dir(&self.path).or_else(|| self.vault.root().map(Path::to_path_buf)) {
             d = d.set_directory(dir);
         }
         self.spawn_dialog(ctx, DialogKind::SaveAs { after }, move || d.save_file());
@@ -272,8 +304,13 @@ impl App {
         match io::save_path(&p, &self.ed.doc, self.ed.active) {
             Ok(()) => {
                 self.saved_rev = self.ed.revision;
+                if self.vault.root().is_some_and(|r| p.starts_with(r)) {
+                    self.vault.refresh();
+                    self.vault.reveal_file(&p);
+                }
+                self.vault.invalidate_backlinks();
                 let note = if Format::from_path(&p) == Some(Format::XMind) {
-                    " (themes and line styles are kept only in .bwmap)"
+                    " (themes and line styles are kept only in .md)"
                 } else {
                     ""
                 };

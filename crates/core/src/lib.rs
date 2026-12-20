@@ -17,6 +17,7 @@ pub mod layout;
 pub mod model;
 pub mod scene;
 pub mod theme;
+pub mod vault;
 
 pub use commands::Editor;
 pub use model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, Topic, TopicId, TopicStyle};

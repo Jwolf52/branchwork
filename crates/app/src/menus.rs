@@ -1,10 +1,11 @@
 //! Menu bar, toolbar, sheet tabs, status line and the shortcuts window.
 
 use bw_core::model::{BubbleShape, EdgeStyle, LayoutKind};
-use bw_core::theme::THEMES;
-use eframe::egui::{self, RichText, ThemePreference};
+use bw_core::theme::THEME_NAMES;
+use eframe::egui::{self, RichText};
 
 use crate::files::ExportKind;
+use crate::settings::UiTheme;
 use crate::{c32, canvas, keys, App, Pending, View};
 
 pub fn top_bar(app: &mut App, ctx: &egui::Context) {
@@ -37,6 +38,27 @@ fn file_menu(app: &mut App, ui: &mut egui::Ui) {
     if ui.button("Open or import…\tCtrl+O").clicked() {
         ui.close_menu();
         app.guard(&ctx, Pending::Open);
+    }
+    if ui.button("Open vault…\tCtrl+Shift+O").clicked() {
+        ui.close_menu();
+        app.open_vault_dialog(&ctx);
+    }
+    let discovered = app.vault.discovered.clone();
+    if !discovered.is_empty() {
+        ui.menu_button("Obsidian vaults", |ui| {
+            for v in discovered {
+                let active = app.vault.root().is_some_and(|r| r == v.path.as_path());
+                if ui.radio(active, &v.name).on_hover_text(v.path.display().to_string()).clicked() {
+                    app.vault.open_vault(v.path);
+                    app.show_vault_panel = true;
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+    if ui.button("Quick switcher…\tCtrl+P").clicked() {
+        ui.close_menu();
+        app.vault.open_quick_switcher();
     }
     ui.separator();
     if ui.button("Save\tCtrl+S").clicked() {
@@ -89,14 +111,16 @@ fn view_menu(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     ui.separator();
+    ui.checkbox(&mut app.show_vault_panel, "Vault files (left)\tCtrl+B");
     ui.checkbox(&mut app.show_inspector, "Details panel (right)");
     ui.separator();
     ui.label(RichText::new("Interface").weak());
     let ctx = ui.ctx().clone();
     for (t, name) in [
-        (ThemePreference::System, "Follow system"),
-        (ThemePreference::Light, "Light"),
-        (ThemePreference::Dark, "Dark"),
+        (UiTheme::Omarchy, "Follow Omarchy"),
+        (UiTheme::System, "Follow system"),
+        (UiTheme::Light, "Light"),
+        (UiTheme::Dark, "Dark"),
     ] {
         if ui.radio(app.ui_theme == t, name).clicked() {
             app.set_ui_theme(&ctx, t);
@@ -137,9 +161,9 @@ fn format_menu(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.menu_button("Theme", |ui| {
-        for t in THEMES {
-            if ui.radio(app.ed.sheet().theme == t.name, t.name).clicked() {
-                app.ed.set_theme(t.name);
+        for &name in THEME_NAMES {
+            if ui.radio(app.ed.sheet().theme.eq_ignore_ascii_case(name), bw_core::theme::display_label(name)).clicked() {
+                app.ed.set_theme(name);
                 ui.close_menu();
             }
         }
@@ -203,6 +227,21 @@ fn format_menu(app: &mut App, ui: &mut egui::Ui) {
 fn toolbar(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     ui.horizontal(|ui| {
+        if ui
+            .add_enabled(app.vault.can_back(), egui::Button::new("←"))
+            .on_hover_text("Back to previous map (Alt+Left)")
+            .clicked()
+        {
+            app.navigate_back(&ctx);
+        }
+        if ui
+            .add_enabled(app.vault.can_forward(), egui::Button::new("→"))
+            .on_hover_text("Forward to next map (Alt+Right)")
+            .clicked()
+        {
+            app.navigate_forward(&ctx);
+        }
+        ui.separator();
         ui.selectable_value(&mut app.view, View::Map, "Map");
         ui.selectable_value(&mut app.view, View::Both, "Map + Outline");
         ui.selectable_value(&mut app.view, View::Outline, "Outline");
@@ -225,15 +264,30 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
             app.redo(&ctx);
         }
         ui.separator();
+        if ui.button("Link").on_hover_text("Link selected topic to another map or URL (Ctrl+L)").clicked() {
+            let sel = app.selected.clone();
+            app.vault.open_link_picker(sel);
+        }
         if ui.button("Fit").on_hover_text("Ctrl+0").clicked() {
             app.fit_pending = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let dark = ctx.style().visuals.dark_mode;
-            let label = if dark { "Light mode" } else { "Dark mode" };
-            if ui.button(label).on_hover_text("Switch the menus and panels between light and dark").clicked() {
-                let t = if dark { ThemePreference::Light } else { ThemePreference::Dark };
-                app.set_ui_theme(&ctx, t);
+            let label = match app.ui_theme {
+                UiTheme::Omarchy => "Theme: Omarchy",
+                UiTheme::Light => "Theme: Light",
+                UiTheme::Dark => "Theme: Dark",
+                UiTheme::System => "Theme: System",
+            };
+            if ui
+                .button(label)
+                .on_hover_text("Cycle interface theme (Omarchy / Light / Dark)")
+                .clicked()
+            {
+                let next = match app.ui_theme {
+                    UiTheme::Omarchy => if app.omarchy.light { UiTheme::Dark } else { UiTheme::Light },
+                    UiTheme::Light | UiTheme::Dark | UiTheme::System => UiTheme::Omarchy,
+                };
+                app.set_ui_theme(&ctx, next);
             }
         });
     });
@@ -344,6 +398,12 @@ fn help_window(app: &mut App, ctx: &egui::Context) {
                 ("Right/middle-drag, scroll, or drag the central topic", "Pan"),
                 ("Drag topic onto topic", "Move as subtopic (moves all selected)"),
                 ("Ctrl+N / O / S", "New, open, save"),
+                ("Ctrl+Shift+O", "Open folder as vault"),
+                ("Ctrl+B", "Show / hide vault files sidebar"),
+                ("Ctrl+P", "Quick switcher (jump to any map in vault)"),
+                ("Ctrl+L", "Link selected topic to another map or URL"),
+                ("Ctrl+Enter / click ↗", "Open the topic's linked map or URL"),
+                ("Alt+Left / Alt+Right", "Back / forward between opened maps"),
             ] {
                 ui.label(RichText::new(k).strong());
                 ui.label(what);

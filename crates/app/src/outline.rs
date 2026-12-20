@@ -33,8 +33,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let rows = app.ed.root().visible_order();
         for (id, depth) in rows {
             let Some(t) = app.ed.topic(&id) else { continue };
-            let (title, has_kids, collapsed, has_notes) =
-                (t.title.clone(), !t.children.is_empty(), t.collapsed, t.notes.is_some());
+            let (title, has_kids, collapsed, has_notes, link) =
+                (t.title.clone(), !t.children.is_empty(), t.collapsed, t.notes.is_some(), t.effective_link());
             ui.horizontal(|ui| {
                 ui.add_space(depth as f32 * 18.0);
                 if has_kids {
@@ -61,6 +61,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 let selected = app.selected == id;
                 let r = ui.selectable_label(app.is_selected(&id), text);
+                if let Some(target) = link {
+                    if ui.small_button("↗").on_hover_text(format!("Open link: {target}")).clicked() {
+                        app.follow_link(&ctx, &target);
+                    }
+                }
                 if has_notes {
                     ui.weak("(notes)");
                 }

@@ -193,6 +193,8 @@ pub struct Topic {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -209,6 +211,7 @@ impl Topic {
             id: new_id(),
             title: title.into(),
             notes: None,
+            link: None,
             labels: Vec::new(),
             collapsed: false,
             style: TopicStyle::default(),
@@ -219,6 +222,19 @@ impl Topic {
     pub fn with_children(mut self, children: Vec<Topic>) -> Self {
         self.children = children;
         self
+    }
+
+    /// Primary link target for this topic: its explicit `link` field, or the
+    /// first inline wikilink / Markdown link in its title.
+    pub fn effective_link(&self) -> Option<String> {
+        if let Some(l) = self.link.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(l.to_string());
+        }
+        crate::io::markdown::extract_inline_links(&self.title).into_iter().next().map(|l| l.target)
+    }
+
+    pub fn has_link(&self) -> bool {
+        self.effective_link().is_some()
     }
 
     pub fn find(&self, id: &str) -> Option<&Topic> {

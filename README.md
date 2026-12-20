@@ -16,10 +16,10 @@ It opens and saves `.xmind` files, so existing maps keep working.
 - **Styling**: 5 built-in themes (Paper, Midnight, Meadow, Ember, Slate); per-topic bubble shape (rounded, rectangle, capsule, ellipse, diamond, hexagon, double outline, underline, text only), fill, border, text colour, size, bold/italic and line style.
 - **Branch line colours**: a topic's line colour colours the line into it and every line below it; set it on the central topic to recolour the whole map. Format ▸ Line colour has quick swatches; the Details panel has a full picker.
 - **Format menu and Details panel**: Layout, Theme, Line style, Bubble shape and Line colour are submenus; the panel's Topic, Bubble, Text, Branch lines and Sheet sections fold open and shut.
-- **Import**: `.xmind` (new `content.json` and legacy `content.xml`), Markdown, OPML, FreeMind/Freeplane `.mm`, indented text. Pasting text also turns lines into topics; pasted Markdown (with `#` headings) is read like an opened `.md` file, and pasting a whole map into an empty map replaces the central topic.
-- **Export**: PNG, SVG, PDF, Markdown, OPML, FreeMind, indented text, `.xmind`.
+- **Native Markdown format**: `.md` is the standard, default format. Plain Markdown files open and save directly in place; any extra map metadata (layout, theme, styles, labels, folding, multiple sheets) is stored inside unobtrusive HTML comments that stay invisible in Markdown viewers and round-trip cleanly.
+- **Import**: `.xmind` (new `content.json` and legacy `content.xml`), OPML, FreeMind/Freeplane `.mm`, indented text, legacy `.bwmap`. Pasting text also turns lines into topics; pasted Markdown (with `#` headings) is read like an opened `.md` file, and pasting a whole map into an empty map replaces the central topic.
+- **Export**: PNG, SVG, PDF, OPML, FreeMind, indented text, `.xmind`.
 - **Agent connection (MCP)**: an AI agent can read and edit the open map live, see [Connecting an agent](#connecting-an-agent-mcp).
-- **Own format**: `.bwmap` (JSON) keeps everything: all sheets, themes, styles and notes.
 
 ## Building
 
@@ -68,7 +68,7 @@ If Branchwork isn't running when the agent first uses a tool, it is started. Clo
 | Read | Edit (each call is one undo step, all or nothing) | App |
 |---|---|---|
 | `get_document`: sheets, selection, file, unsaved changes | `add_topics`: nested topics with notes, labels and style | `select_topics` |
-| `get_map`: topic tree with ids | `update_topics`: title, notes, labels, fold, style | `save` (.bwmap / .xmind) |
+| `get_map`: topic tree with ids | `update_topics`: title, notes, labels, fold, style | `save` (.md / .xmind) |
 | `find_topics`: search titles, notes, labels | `move_topics`, `delete_topics` | `export` (any export format) |
 | `render_preview`: PNG of a sheet | `import_outline`: Markdown or indented text | `open_file`, `new_map` |
 | | `update_sheet` (layout, theme, line style), `add_sheet`, `delete_sheet`, `show_sheet`, `undo`, `redo` | |

@@ -79,7 +79,7 @@ pub fn build(sheet: &Sheet, layout: &Layout) -> Scene {
         let Some(t) = topic(&n.id) else { continue };
         let r = resolve(t, n);
         let rect = n.rect;
-        push_bubble(&mut shapes, rect, &r, n.depth, theme);
+        push_bubble(&mut shapes, rect, &r, n.depth, &theme);
         push_topic_text(&mut shapes, t, rect, &r);
 
         if n.folded_children > 0 {
@@ -159,10 +159,12 @@ fn push_bubble(shapes: &mut Vec<Shape>, rect: Rect, r: &theme::Resolved, depth: 
 
 fn push_topic_text(shapes: &mut Vec<Shape>, t: &Topic, rect: Rect, r: &theme::Resolved) {
     let label_h = if t.labels.is_empty() { 0.0 } else { 18.0 };
+    let has_link = t.has_link();
+    let text_cx = if has_link { rect.cx() - crate::layout::LINK_BADGE_PAD * 0.45 } else { rect.cx() };
     let lines: Vec<String> =
         if t.title.is_empty() { vec![String::new()] } else { t.title.split('\n').map(str::to_string).collect() };
     shapes.push(Shape::Text {
-        cx: rect.cx(),
+        cx: text_cx,
         cy: rect.y + (rect.h - label_h) / 2.0,
         lines,
         size: r.font_size,
@@ -170,6 +172,21 @@ fn push_topic_text(shapes: &mut Vec<Shape>, t: &Topic, rect: Rect, r: &theme::Re
         bold: r.bold,
         italic: r.italic,
     });
+    if has_link {
+        // Vector ↗ link badge so canvas, SVG, PNG, and PDF all render it crisply.
+        let b = crate::layout::link_badge_rect(rect, !t.labels.is_empty());
+        let bg = Color { r: r.text.r, g: r.text.g, b: r.text.b, a: 36 };
+        let ring = Color { r: r.text.r, g: r.text.g, b: r.text.b, a: 120 };
+        shapes.push(Shape::Rect { rect: b, radius: 3.0, fill: bg, stroke: ring, stroke_w: 1.0 });
+        let m = 4.2;
+        let (x0, y0, x1, y1) = (b.x + m, b.y + m, b.right() - m, b.bottom() - m);
+        shapes.push(Shape::Line { points: vec![(x0, y1), (x1, y0)], color: r.text, width: 1.4 });
+        shapes.push(Shape::Line {
+            points: vec![(x1 - 4.0, y0), (x1, y0), (x1, y0 + 4.0)],
+            color: r.text,
+            width: 1.4,
+        });
+    }
     if !t.labels.is_empty() {
         shapes.push(Shape::Text {
             cx: rect.cx(),

@@ -19,18 +19,43 @@ fn key(ctx: &egui::Context, m: Modifiers, k: Key) -> bool {
 const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 
 pub fn handle(app: &mut App, ctx: &egui::Context) {
-    // File shortcuts work even while typing.
+    // File and vault navigation shortcuts work even while typing.
     if key(ctx, CMD_SHIFT, Key::S) {
         app.save_as(ctx);
     }
     if key(ctx, Modifiers::COMMAND, Key::S) {
         app.save(ctx);
     }
+    if key(ctx, CMD_SHIFT, Key::O) {
+        app.open_vault_dialog(ctx);
+    }
     if key(ctx, Modifiers::COMMAND, Key::O) {
         app.guard(ctx, Pending::Open);
     }
     if key(ctx, Modifiers::COMMAND, Key::N) {
         app.guard(ctx, Pending::New);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::B) {
+        app.show_vault_panel = !app.show_vault_panel;
+    }
+    if key(ctx, Modifiers::COMMAND, Key::P) {
+        app.end_edit(ctx, true);
+        app.vault.open_quick_switcher();
+        return;
+    }
+    if key(ctx, Modifiers::COMMAND, Key::L) {
+        app.end_edit(ctx, true);
+        let sel = app.selected.clone();
+        app.vault.open_link_picker(sel);
+        return;
+    }
+    if key(ctx, Modifiers::ALT, Key::ArrowLeft) {
+        app.navigate_back(ctx);
+        return;
+    }
+    if key(ctx, Modifiers::ALT, Key::ArrowRight) {
+        app.navigate_forward(ctx);
+        return;
     }
 
     // Check focus now, not last frame's value: a title edit that just ended
@@ -81,6 +106,12 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     handle_tabs(app, ctx);
 
     let sel = app.selected.clone();
+    if key(ctx, Modifiers::COMMAND, Key::Enter) {
+        if let Some(link) = app.ed.topic(&sel).and_then(|t| t.effective_link()) {
+            app.follow_link(ctx, &link);
+        }
+        return;
+    }
     if key(ctx, Modifiers::NONE, Key::Enter) {
         add_sibling(app);
     }

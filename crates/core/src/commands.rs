@@ -318,6 +318,17 @@ impl Editor {
         true
     }
 
+    pub fn set_link(&mut self, id: &str, link: &str) -> bool {
+        let new = (!link.trim().is_empty()).then(|| link.trim().to_string());
+        match self.topic(id) {
+            Some(t) if t.link != new => {}
+            _ => return false,
+        }
+        self.checkpoint(Some(&format!("link:{id}")));
+        self.topic_mut(id).unwrap().link = new;
+        true
+    }
+
     pub fn set_labels(&mut self, id: &str, labels: Vec<String>) -> bool {
         let labels: Vec<String> =
             labels.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();

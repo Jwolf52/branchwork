@@ -44,12 +44,12 @@ impl Format {
 
     /// Formats that keep everything (all sheets, styles, notes, labels).
     pub fn is_full_fidelity(self) -> bool {
-        matches!(self, Format::Native)
+        matches!(self, Format::Markdown | Format::Native)
     }
 }
 
 /// Extensions for the open dialog.
-pub const OPEN_EXTENSIONS: &[&str] = &["bwmap", "xmind", "md", "markdown", "opml", "mm", "txt"];
+pub const OPEN_EXTENSIONS: &[&str] = &["md", "markdown", "xmind", "opml", "mm", "txt", "bwmap"];
 
 pub fn open_path(path: &Path) -> Result<Document, String> {
     let fmt = Format::from_path(path).ok_or("Unknown file type")?;
@@ -60,7 +60,7 @@ pub fn open_path(path: &Path) -> Result<Document, String> {
     match fmt {
         Format::Native => native::from_json(&text()),
         Format::XMind => xmind::read(&bytes),
-        Format::Markdown => Ok(single(markdown::import(&text(), title))),
+        Format::Markdown => Ok(markdown::read_document(&text(), title)),
         Format::Opml => opml::import(&text(), title).map(single),
         Format::FreeMind => freemind::import(&text()).map(single),
         Format::Text => Ok(single(text::import(&text(), title))),
@@ -75,7 +75,7 @@ pub fn save_path(path: &Path, doc: &Document, active: usize) -> Result<(), Strin
     let bytes: Vec<u8> = match fmt {
         Format::Native => native::to_json(doc).into_bytes(),
         Format::XMind => xmind::write(doc)?,
-        Format::Markdown => markdown::export(&sheet.root).into_bytes(),
+        Format::Markdown => markdown::write_document(doc).into_bytes(),
         Format::Opml => opml::export(&sheet.root, &sheet.title).into_bytes(),
         Format::FreeMind => freemind::export(&sheet.root).into_bytes(),
         Format::Text => text::export(&sheet.root).into_bytes(),

@@ -166,6 +166,17 @@ pub fn junction(n: &Node, kind: LayoutKind) -> (f32, f32) {
     }
 }
 
+/// Horizontal space reserved on a topic bubble for its clickable link badge.
+pub const LINK_BADGE_PAD: f32 = 22.0;
+
+/// Position of a linked topic's clickable badge (`↗`) in map coordinates.
+pub fn link_badge_rect(rect: Rect, has_labels: bool) -> Rect {
+    let label_h = if has_labels { 18.0 } else { 0.0 };
+    let size = 16.0;
+    let cy = rect.y + (rect.h - label_h) / 2.0;
+    Rect::new(rect.right() - size - 6.0, cy - size / 2.0, size, size)
+}
+
 /// Size of a topic box: text plus padding by depth, grown so the text fits
 /// inside its bubble shape.
 pub fn topic_size(m: &dyn Measure, t: &Topic, depth: usize, theme: &Theme) -> (f32, f32) {
@@ -173,7 +184,8 @@ pub fn topic_size(m: &dyn Measure, t: &Topic, depth: usize, theme: &Theme) -> (f
     let text = if t.title.is_empty() { " " } else { &t.title };
     let (tw, th) = m.measure(text, r.font_size, r.bold);
     let label_h = if t.labels.is_empty() { 0.0 } else { 18.0 };
-    let (tw, th) = (tw, th + label_h);
+    let link_w = if t.has_link() { LINK_BADGE_PAD } else { 0.0 };
+    let (tw, th) = (tw + link_w, th + label_h);
     let (px, py) = match depth {
         0 => (26.0, 15.0),
         1 => (18.0, 10.0),
@@ -248,7 +260,7 @@ impl Ctx {
 
 pub fn layout_sheet(sheet: &Sheet, m: &dyn Measure) -> Layout {
     let theme = theme::by_name(&sheet.theme);
-    let mut ctx = Ctx::new(m, theme, &sheet.root);
+    let mut ctx = Ctx::new(m, &theme, &sheet.root);
     match sheet.layout {
         LayoutKind::MindMap => mindmap::layout(&mut ctx, &sheet.root),
         LayoutKind::Logic => horizontal::layout_logic(&mut ctx, &sheet.root),

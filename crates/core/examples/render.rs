@@ -15,6 +15,7 @@ fn main() {
         t("Support"),
     ]);
     root.children[0].children[0].notes = Some("Ten calls booked".into());
+    root.children[1].link = Some("[[Design Spec]]".into());
     root.children[1].labels = vec!["v1".into()];
     root.children[3].collapsed = true;
     // A sheet showing every bubble shape and a recoloured branch.
@@ -32,6 +33,7 @@ fn main() {
     shapes.children[1].style.line_color = Some(bw_core::Color::rgb(0x2a, 0x9d, 0x8f));
 
     let sheets = [
+        (LayoutKind::MindMap, "Omarchy", &root),
         (LayoutKind::MindMap, "Matte", &root),
         (LayoutKind::Logic, "Paper", &root),
         (LayoutKind::Logic, "Midnight", &root),

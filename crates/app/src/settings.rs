@@ -3,17 +3,30 @@
 
 use std::path::PathBuf;
 
-use eframe::egui::ThemePreference;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UiTheme {
+    Omarchy,
+    System,
+    Light,
+    Dark,
+}
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
-    pub theme: ThemePreference,
+    pub theme: UiTheme,
     pub inspector_open: bool,
+    pub vault_panel_open: bool,
+    pub vault: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: ThemePreference::Dark, inspector_open: true }
+        Self {
+            theme: UiTheme::Omarchy,
+            inspector_open: true,
+            vault_panel_open: true,
+            vault: None,
+        }
     }
 }
 
@@ -32,11 +45,12 @@ fn path() -> Option<PathBuf> {
     Some(config_dir()?.join("settings.txt"))
 }
 
-pub fn theme_name(t: ThemePreference) -> &'static str {
+pub fn theme_name(t: UiTheme) -> &'static str {
     match t {
-        ThemePreference::System => "system",
-        ThemePreference::Light => "light",
-        ThemePreference::Dark => "dark",
+        UiTheme::Omarchy => "omarchy",
+        UiTheme::System => "system",
+        UiTheme::Light => "light",
+        UiTheme::Dark => "dark",
     }
 }
 
@@ -47,10 +61,18 @@ impl Settings {
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match (k.trim(), v.trim()) {
-                ("theme", "light") => s.theme = ThemePreference::Light,
-                ("theme", "dark") => s.theme = ThemePreference::Dark,
-                ("theme", "system") => s.theme = ThemePreference::System,
+                ("theme", "omarchy") => s.theme = UiTheme::Omarchy,
+                ("theme", "light") => s.theme = UiTheme::Light,
+                ("theme", "dark") => s.theme = UiTheme::Dark,
+                ("theme", "system") => s.theme = UiTheme::System,
                 ("inspector", v) => s.inspector_open = v != "closed",
+                ("vault_panel", v) => s.vault_panel_open = v != "closed",
+                ("vault", v) if !v.is_empty() => {
+                    let p = PathBuf::from(v);
+                    if p.is_dir() {
+                        s.vault = Some(p);
+                    }
+                }
                 _ => {}
             }
         }
@@ -63,11 +85,15 @@ impl Settings {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let text = format!(
-            "theme={}\ninspector={}\n",
+        let mut text = format!(
+            "theme={}\ninspector={}\nvault_panel={}\n",
             theme_name(self.theme),
-            if self.inspector_open { "open" } else { "closed" }
+            if self.inspector_open { "open" } else { "closed" },
+            if self.vault_panel_open { "open" } else { "closed" },
         );
+        if let Some(v) = &self.vault {
+            text.push_str(&format!("vault={}\n", v.display()));
+        }
         let _ = std::fs::write(p, text);
     }
 }

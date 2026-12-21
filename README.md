@@ -1,103 +1,185 @@
-# Branchwork
+<p align="center">
+  <img src="assets/icon.svg" alt="Branchwork icon" width="96" height="96">
+</p>
 
-An original mind-mapping app for Windows and Linux, written in Rust (egui).
-It opens and saves `.xmind` files, so existing maps keep working.
+<h1 align="center">Branchwork</h1>
+
+<p align="center">
+  A fast, keyboard-first mind mapping and outlining app for Linux and Windows, built in Rust.<br>
+  Your maps are plain Markdown files that stay readable anywhere.
+</p>
+
+---
+
+## Overview
+
+Branchwork lets you think visually on a mind-map canvas or linearly in an editable outline—both views stay in sync over the same document. By default, every map is just a standalone `.md` file you can open, edit, version-control, or share like any other text file. When you want to connect a collection of maps together, you can optionally open a folder (or an existing Obsidian vault) for sidebar browsing, quick switching, and `[[wikilinks]]`.
+
+### Who it's for
+
+- **Thinkers & planners** who want a snappy native desktop app instead of a heavy browser-based tool.
+- **Markdown / Obsidian users** who want visual mind maps stored directly inside plain `.md` files without lock-in.
+- **AI-assisted workflows** where an agent reads and updates the open map live over MCP while you stay in control with normal undo/redo.
 
 ## Features
 
-- **Vaultless by default**: create, open, and save standalone `.md` maps anywhere like a word processor — no vault setup required. Vaults are an optional feature (File ▸ Vault or `Ctrl+Shift+O` to open a folder or discovered Obsidian vault, `Ctrl+Shift+B` to toggle the vault sidebar, `Ctrl+P` for Quick Switcher).
-- **Browser-style map tabs**: open multiple maps at once in separate rounded tabs along the bottom bar. Supports `Ctrl+T` / `Ctrl+N` (new tab), `Ctrl+W` or middle-click (close tab), `Ctrl+Shift+T` (reopen closed tab), `Ctrl+Tab` / `Ctrl+Shift+Tab` (next / previous tab), and right-click tab menus. Multi-sheet documents are managed from the compact sheet switcher on the right side of the tab bar and in the Details panel.
-- **Word-processor formatting & word wrap**: format topic titles, notes, and selected topics with bold (`Ctrl+B`), italic (`Ctrl+I`), underline (`Ctrl+U`), strikethrough (`Ctrl+Shift+X`), inline code (`` Ctrl+` ``), highlight (`Ctrl+Shift+H`), font size (`A−` / `A+`), and alignment (Left / Center / Right) via the toolbar, Format menu, or Details panel. Long titles wrap automatically inside bubbles to prevent clipping and overly wide nodes; per-topic wrap width can be tuned in Details ▸ Text.
-- **Obsidian-style `[[wikilinks]]`**: inline `[[Target]]`, `[[Target|Alias]]`, and `[label](url)` links render **bold and underlined** across the canvas, outline view, inspector link chips, and SVG/PDF exports.
-- **Interface & theme**: 3-mode theme picker (`System`, `Light`, `Dark`) in the top menu bar and View ▸ Theme. On Omarchy, `System` follows the live Omarchy palette automatically; all themes use friendly rounded corners and wrap cleanly in narrow/half-window layouts. The right-hand Details panel folds away with `»` and comes back with `«`.
-- **Map editing**: keyboard-first (Tab, Enter, F2, Delete, arrows), drag a topic onto another to move it, undo/redo, zoom/pan (touchpad pinch-to-zoom included, also on Wayland), several sheets per file.
-- **Edit in the bubble**: click a selected topic again (or press F2, or just type) and the text is edited right inside its bubble, which wraps and grows as you type.
-- **Select several topics**: drag a box on empty space, or Ctrl/Shift+click. Style changes, Delete, fold and drag-to-move then apply to all of them (one undo step). Ctrl+A selects all.
-- **Fold knobs**: hover a topic to see a small knob where its branches meet; click it to fold or unfold that branch. A folded branch shows a count you can click to open it again.
-- **Panning**: right- or middle-drag, scroll, or drag the central topic.
-- **Outline view**: the same tree as an editable indented list (`Ctrl+3`), or side by side with the map (`Ctrl+2`), rendering inline formatting and bold+underlined `[[wikilinks]]`.
-- **Layouts**: mind map, logic chart, tree, timeline (down: a spine with main topics alternating left and right) and timeline (across: main topics in a row, subtopics alternating above and below).
-- **Styling**: 7 built-in map themes (System (Omarchy), Matte, Paper, Midnight, Meadow, Ember, Slate); per-topic bubble shape (rounded, rectangle, capsule, ellipse, diamond, hexagon, double outline, underline, text only), fill, border, text colour, size, bold/italic/underline/strikethrough, alignment, wrap width, and line style.
-- **Branch line colours**: a topic's line colour colours the line into it and every line below it; set it on the central topic to recolour the whole map. Format ▸ Line colour has quick swatches; the Details panel has a full picker.
-- **Format menu and Details panel**: Layout, Map theme, Line style, Text, Bubble shape and Line colour are submenus; the panel's Topic (with a Notes formatting bar), Bubble, Text, Branch lines, Sheet and Backlinks sections fold open and shut.
-- **Native Markdown format**: `.md` is the standard, default format. Plain Markdown files open and save directly in place; any extra map metadata (layout, theme, styles, labels, folding, multiple sheets) is stored inside unobtrusive HTML comments that stay invisible in Markdown viewers and round-trip cleanly.
-- **Import**: `.xmind` (new `content.json` and legacy `content.xml`), OPML, FreeMind/Freeplane `.mm`, indented text, legacy `.bwmap`. Pasting text also turns lines into topics; pasted Markdown (with `#` headings) is read like an opened `.md` file, and pasting a whole map into an empty map replaces the central topic.
-- **Export**: PNG, SVG, PDF, OPML, FreeMind, indented text, `.xmind`.
-- **Agent connection (MCP)**: an AI agent can read and edit the open map live, see [Connecting an agent](#connecting-an-agent-mcp).
+### Mapping & Outlining
+- **Two synchronized views**: switch between Map (`Ctrl+1`), side-by-side Split (`Ctrl+2`), and Outline (`Ctrl+3`) at any time.
+- **Multiple layouts**: Mind Map, Logic Chart, Tree, Timeline (down), and Timeline (across).
+- **Direct editing**: click a selected topic again, press `F2`, or just start typing to edit inside the bubble—text wraps and resizes as you type.
+- **Keyboard-first & mouse-friendly**: navigate with arrows, add topics with `Tab` / `Enter`, drag topics to reorganize, box-select or `Ctrl`/`Shift`+click for multi-topic edits, fold branches from hover knobs, and pan/zoom smoothly (including touchpad pinch-to-zoom on Wayland).
+- **Browser-style tabs & sheets**: keep multiple maps open along the bottom tab bar (`Ctrl+T`, `Ctrl+W`, `Ctrl+Shift+T`, `Ctrl+Tab`), and organize multi-sheet documents from the sheet switcher.
 
-## Building
+### Rich Text, Notes & Links
+- **Inline formatting**: bold (`Ctrl+B`), italic (`Ctrl+I`), underline (`Ctrl+U`), strikethrough (`Ctrl+Shift+X`), inline code (`` Ctrl+` ``), highlight (`Ctrl+Shift+H`), font size, and alignment—usable on titles, notes, and selected topics.
+- **Automatic word wrap**: long titles wrap cleanly inside bubbles, with optional per-topic wrap width in the Details panel.
+- **Clickable links**: `[[wikilinks]]`, `[[Target|Alias]]`, and `[label](url)` links render **bold and underlined** across the canvas, outline, Details panel, and SVG/PDF exports. Backlinks are tracked across your open vault.
+
+### Optional Vaults
+- **Vaultless by default**: create, open, and save standalone `.md` maps anywhere with zero setup.
+- **Folder & Obsidian vault support**: open any directory (`Ctrl+Shift+O`) to get a collapsible file sidebar (`Ctrl+Shift+B`), Quick Switcher (`Ctrl+P`), and link picker (`Ctrl+L`).
+
+### Themes & Customization
+- **Customizable interface**: toggle panels and top-bar controls from the View menu; resize the Vault, Outline, and Details panels so the map stays visible in the center.
+- **3-mode app theme**: `System`, `Light`, and `Dark`. On **Omarchy**, `System` automatically follows your live desktop palette, window rounding, and app icon (`branchwork sync-icon`).
+- **7 built-in map themes**: System (Omarchy), Matte, Paper, Midnight, Meadow, Ember, and Slate.
+- **Per-topic styling**: 9 bubble shapes (rounded, rectangle, capsule, ellipse, diamond, hexagon, double outline, underline, text only), fill/border/text colours, line styles, and inherited branch line colours.
+
+## How It Works
+
+Branchwork uses **Markdown (`.md`)** as its native file format:
+
+1. **Plain Markdown stays plain**: documents without extra styling save cleanly as standard headings, lists, and notes.
+2. **Metadata stays invisible**: when you use layouts, themes, custom colours, labels, folded branches, or multiple sheets, Branchwork stores that metadata inside unobtrusive HTML comments that remain hidden in normal Markdown viewers and round-trip intact.
+3. **One document, multiple views**: the canvas renderer, outline view, and SVG/PNG/PDF exporters all share the same layout and scene pipeline in `bw-core`.
+
+Pasting text turns indented lines into topics automatically, and pasting Markdown with `#` headings imports it with nested structure and notes.
+
+## Supported Formats
+
+| Format | Open / Import | Save / Export | Notes |
+|---|:---:|:---:|---|
+| Markdown (`.md`) | Yes | Yes | Default native format; plain files open and save in place |
+| SVG, PNG, PDF | — | Yes | Vector and raster exports with rich text and clickable links |
+| OPML (`.opml`) | Yes | Yes | Standard outline interchange |
+| FreeMind / Freeplane (`.mm`) | Yes | Yes | Classic mind-map interchange |
+| Indented text (`.txt`) | Yes | Yes | One topic per line, indentation for nesting |
+| XMind (`.xmind`) | Yes | Yes | Supports reading and writing `.xmind` files (titles, notes, labels, folding, layout, basic colours) |
+| Legacy `.bwmap` | Yes | — | Older Branchwork format |
+
+## Keyboard Shortcuts
+
+| Context | Shortcut | Action |
+|---|---|---|
+| **Topics (Map)** | `Tab` / `Shift+Tab` | Add subtopic / add parent |
+| | `Enter` / `Insert` | Add sibling / add subtopic |
+| | `F2` or start typing | Edit topic inline |
+| | `Delete` / `Backspace` | Delete selected topic(s) |
+| | `Space` | Fold / unfold branch |
+| | `Arrows` | Move between topics |
+| | `Alt+Up` / `Alt+Down` | Reorder among siblings |
+| **Topics (Outline)** | `Tab` / `Shift+Tab` | Indent / outdent |
+| | `Up` / `Down` | Move through rows |
+| | `Left` / `Right` | Collapse / expand |
+| **Formatting** | `Ctrl+B` / `Ctrl+I` / `Ctrl+U` | Bold / Italic / Underline |
+| | `Ctrl+Shift+X` | Strikethrough |
+| | `` Ctrl+` `` / `Ctrl+Shift+H` | Inline code / Highlight |
+| **Views & Navigation** | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Map / Split / Outline view |
+| | `Ctrl+0` / `Ctrl++` / `Ctrl+-` | Fit map / Zoom in / Zoom out |
+| | `Ctrl+Enter` | Follow link on selected topic |
+| | `Alt+Left` / `Alt+Right` | Navigate history back / forward |
+| **Tabs & Files** | `Ctrl+T` / `Ctrl+N` / `Ctrl+W` | New tab / Close tab |
+| | `Ctrl+Shift+T` | Reopen closed tab |
+| | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
+| | `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` | Open / Save / Save As |
+| | `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo |
+| **Vaults & Links** | `Ctrl+Shift+O` | Open folder / vault |
+| | `Ctrl+Shift+B` | Toggle vault sidebar |
+| | `Ctrl+P` | Quick Switcher |
+| | `Ctrl+L` | Toggle link picker |
+
+## Building & Running
+
+### Prerequisites
+
+- **Rust** toolchain (`cargo`, stable)
+- **Windows**: Visual Studio C++ Build Tools
+- **Linux (Fedora)**:
+  ```sh
+  sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel \
+    libXcursor-devel libXrandr-devel libXi-devel mesa-libGL-devel gtk3-devel fontconfig-devel
+  ```
+- **Linux (Debian/Ubuntu)**: install the matching `-dev` packages.
+
+### Build & Test
 
 ```sh
-cargo test -p bw-core              # model, layout, formats, exports
-cargo run -p branchwork            # debug run
+cargo test                         # run all unit & export tests
+cargo run -p branchwork            # run in debug mode
 cargo build --release -p branchwork
 ```
 
-The release binary is `target/release/branchwork(.exe)`. Pass a file path to open it: `branchwork map.xmind`.
-
-Windows needs the Visual Studio C++ Build Tools. Linux (Fedora) needs:
+The release binary is written to `target/release/branchwork` (`branchwork.exe` on Windows). Pass any file path to open it directly:
 
 ```sh
-sudo dnf install gcc pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel \
-  libXcursor-devel libXrandr-devel libXi-devel mesa-libGL-devel gtk3-devel fontconfig-devel
+./target/release/branchwork notes.md
 ```
 
-(On Debian/Ubuntu, use the matching `-dev` packages.)
+### App Icon
 
-The app icon is drawn in `assets/icon.svg`. After changing it, run
-`cargo run -p bw-core --example make_icon` to regenerate `icon.ico` (built into the Windows exe),
-`icon-128.rgba` (window and taskbar icon) and `icon-256.png` (for a Linux `.desktop` file;
-the window's app id is `branchwork`).
+The default icon is defined in `assets/icon.svg` (Matte Black palette). After editing it, regenerate the bundled assets:
 
-## Connecting an agent (MCP)
+```sh
+cargo run -p bw-core --example make_icon
+```
 
-Branchwork includes an [MCP](https://modelcontextprotocol.io) server, so an AI agent (Claude Code, Claude Desktop or any MCP client) can work on the map open in the window. Changes appear on screen as they happen, and each one is a normal undo step (Ctrl+Z).
+On Omarchy, `branchwork sync-icon` renders the icon using your active desktop theme into `~/.local/share/icons/hicolor/` and refreshes the icon cache.
 
-Register the command `branchwork mcp` with your client. For Claude Code:
+## Connecting an AI Agent (MCP)
+
+Branchwork includes a built-in [Model Context Protocol](https://modelcontextprotocol.io) server so an AI agent (Claude Code, Claude Desktop, or any MCP client) can read and edit your open map live. Changes appear immediately on screen, and every edit is a normal undo step (`Ctrl+Z`).
+
+**Claude Code:**
 
 ```sh
 claude mcp add branchwork -- /path/to/branchwork mcp
 ```
 
-For Claude Desktop or other clients, add it to the client's MCP config:
+**Claude Desktop / other MCP clients:**
 
 ```json
-{ "mcpServers": { "branchwork": { "command": "/path/to/branchwork", "args": ["mcp"] } } }
+{
+  "mcpServers": {
+    "branchwork": {
+      "command": "/path/to/branchwork",
+      "args": ["mcp"]
+    }
+  }
+}
 ```
 
-If Branchwork isn't running when the agent first uses a tool, it is started. Closing the agent leaves the window open.
+If Branchwork is not running when an agent calls a tool, it launches automatically. Closing the agent leaves your window open.
 
-**Tools**
-
-| Read | Edit (each call is one undo step, all or nothing) | App |
+| Read | Edit (atomic, one undo step each) | App |
 |---|---|---|
-| `get_document`: sheets, selection, file, unsaved changes | `add_topics`: nested topics with notes, labels and style | `select_topics` |
-| `get_map`: topic tree with ids | `update_topics`: title, notes, labels, fold, style | `save` (.md / .xmind) |
-| `find_topics`: search titles, notes, labels | `move_topics`, `delete_topics` | `export` (any export format) |
-| `render_preview`: PNG of a sheet | `import_outline`: Markdown or indented text | `open_file`, `new_map` |
-| | `update_sheet` (layout, theme, line style), `add_sheet`, `delete_sheet`, `show_sheet`, `undo`, `redo` | |
+| `get_document` — sheets, selection, file, unsaved state | `add_topics` — nested topics with notes, labels, style | `select_topics` |
+| `get_map` — topic tree with IDs | `update_topics` — title, notes, labels, fold, style | `save` (`.md` / `.xmind`) |
+| `find_topics` — search titles, notes, labels | `move_topics`, `delete_topics` | `export` (any export format) |
+| `render_preview` — PNG of a sheet | `import_outline` — Markdown or indented text | `open_file`, `new_map` |
+| | `update_sheet`, `add_sheet`, `delete_sheet`, `show_sheet`, `undo`, `redo` | |
 
-`open_file` and `new_map` refuse while there are unsaved changes unless the agent passes `discard_unsaved: true`.
+`open_file` and `new_map` refuse to overwrite unsaved changes unless `discard_unsaved: true` is passed.
 
-**How it connects**: the app listens on `127.0.0.1` on a random port and writes the port and a random token to `$XDG_RUNTIME_DIR/branchwork/mcp-endpoint.json` (Linux; readable only by you) or `%APPDATA%\Branchwork\mcp-endpoint.json` (Windows). `branchwork mcp` reads that file to connect, so only your own user account can drive the app. If several windows are open, the most recently started one is used. The code is in `crates/core/src/automation.rs` (the tools) and `crates/app/src/mcp.rs` (server and bridge).
+**Security**: the desktop app listens only on `127.0.0.1` with a random port and random token stored in `$XDG_RUNTIME_DIR/branchwork/mcp-endpoint.json` (Linux, user-readable only) or `%APPDATA%\Branchwork\mcp-endpoint.json` (Windows).
 
-## XMind files
+## Project Structure
 
-- Branchwork reads titles, notes, labels, folding, layout and basic text/fill/line colours.
-- It does **not** keep relationships, images, icons/markers, summaries, boundaries or free topic positions.
-- When you open an `.xmind` file that XMind made, Branchwork treats it as an import: Save asks for a new file, so the original is never overwritten.
-- `.xmind` files saved by Branchwork are saved in place.
-- To check your own files without changing them, run this. It reports counts only, plus anything that would not be kept:
-
-```sh
-cargo run --release -p bw-core --example check_xmind -- path/to/*.xmind
+```text
+crates/core   bw-core — document model, undo/redo, layout, themes, scene, formats, SVG/PNG/PDF
+crates/app    branchwork — egui desktop app (canvas, outline, inspector, vault panel, tabs, MCP)
+assets/       app icon sources and generated icon files
 ```
 
-The `.xmind` support is built only from the file format: no XMind code, assets or designs are used.
+## License
 
-## Layout
-
-```
-crates/core   bw-core: model, undo/redo, layout, themes, scene, file formats, SVG/PNG/PDF
-crates/app    branchwork: the egui desktop app (canvas, outline, inspector, menus)
-```
+[MIT](Cargo.toml)

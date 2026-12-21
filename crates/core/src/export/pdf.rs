@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use crate::model::{Color, Sheet};
+use crate::model::{Color, Sheet, TextAlign};
 use crate::scene::{Scene, Shape, LINE_HEIGHT};
 
 /// Unicode to WinAnsi. Characters outside it become '?'.
@@ -35,7 +35,7 @@ fn pdf_string(s: &str, out: &mut Vec<u8>) {
     out.push(b')');
 }
 
-/// Rough Helvetica advance width per character, as a fraction of font size.
+/// Rough Helvetica/Courier advance width per character, as a fraction of font size.
 fn text_width(s: &str, size: f32, bold: bool) -> f32 {
     let w: f32 = s
         .chars()
@@ -49,6 +49,14 @@ fn text_width(s: &str, size: f32, bold: bool) -> f32 {
         })
         .sum();
     w * size * if bold { 1.06 } else { 1.0 }
+}
+
+fn span_width(s: &str, size: f32, bold: bool, italic: bool, code: bool) -> f32 {
+    if code {
+        s.chars().count() as f32 * size * 0.60
+    } else {
+        text_width(s, size, bold) * if italic { 1.02 } else { 1.0 }
+    }
 }
 
 struct Page {
@@ -196,17 +204,98 @@ pub fn scene_to_pdf(scene: &Scene) -> Vec<u8> {
                     pg.ops.extend_from_slice(b" Tj ET\n");
                 }
             }
+            Shape::RichText { rect, cx, cy, lines, size, color, align } => {
+                let lh = size * LINE_HEIGHT;
+                let top = cy - lh * (lines.len() as f32 - 1.0) / 2.0;
+                for (i, line) in lines.iter().enumerate() {
+                    if line.spans.is_empty() {
+                        continue;
+                    }
+                    let widths: Vec<f32> = line
+                        .spans
+                        .iter()
+                        .map(|sp| span_width(&sp.text, *size, sp.style.bold, sp.style.italic, sp.style.code))
+                        .collect();
+                    let line_w: f32 = widths.iter().sum();
+                    let line_x = match align {
+                        TextAlign::Left => rect.x,
+                        TextAlign::Center => cx - line_w / 2.0,
+                        TextAlign::Right => rect.right() - line_w,
+                    };
+                    let row_cy = top + i as f32 * lh;
+                    let baseline_y = row_cy + size * 0.35;
+
+                    // 1. Highlight and inline code background rects.
+                    let mut cur_x = line_x;
+                    for (sp, &sw) in line.spans.iter().zip(&widths) {
+                        if sp.style.highlight || sp.style.code {
+                            if sp.style.highlight {
+                                pg.fill(Color::rgb(255, 235, 130));
+                            } else {
+                                pg.fill(Color::rgb(220, 224, 230));
+                            }
+                            let pad_x = if sp.style.code { 2.0 } else { 1.0 };
+                            let rh = size * 1.12;
+                            let (rx, ry) = pg.p(cur_x - pad_x, row_cy + rh / 2.0);
+                            pg.op(&format!("{rx:.2} {ry:.2} {:.2} {:.2} re f", sw + pad_x * 2.0, rh));
+                        }
+                        cur_x += sw;
+                    }
+
+                    // 2. Text runs.
+                    pg.fill(*color);
+                    let mut cur_x = line_x;
+                    for (sp, &sw) in line.spans.iter().zip(&widths) {
+                        if !sp.text.is_empty() {
+                            let font = if sp.style.code {
+                                "F5"
+                            } else {
+                                match (sp.style.bold, sp.style.italic) {
+                                    (false, false) => "F1",
+                                    (true, false) => "F2",
+                                    (false, true) => "F3",
+                                    (true, true) => "F4",
+                                }
+                            };
+                            let (x, y) = pg.p(cur_x, baseline_y);
+                            pg.ops.extend_from_slice(format!("BT /{font} {size:.1} Tf {x:.2} {y:.2} Td ").as_bytes());
+                            pdf_string(&sp.text, &mut pg.ops);
+                            pg.ops.extend_from_slice(b" Tj ET\n");
+                        }
+                        cur_x += sw;
+                    }
+
+                    // 3. Underline and strikethrough strokes.
+                    let deco_w = (size * 0.075).max(0.8);
+                    let mut cur_x = line_x;
+                    for (sp, &sw) in line.spans.iter().zip(&widths) {
+                        if sp.style.underline {
+                            let (x0, y) = pg.p(cur_x, baseline_y + size * 0.14);
+                            let (x1, _) = pg.p(cur_x + sw, baseline_y + size * 0.14);
+                            pg.stroke(*color, deco_w);
+                            pg.op(&format!("{x0:.2} {y:.2} m {x1:.2} {y:.2} l S"));
+                        }
+                        if sp.style.strikethrough {
+                            let (x0, y) = pg.p(cur_x, baseline_y - size * 0.28);
+                            let (x1, _) = pg.p(cur_x + sw, baseline_y - size * 0.28);
+                            pg.stroke(*color, deco_w);
+                            pg.op(&format!("{x0:.2} {y:.2} m {x1:.2} {y:.2} l S"));
+                        }
+                        cur_x += sw;
+                    }
+                }
+            }
         }
     }
 
     // Assemble the file.
-    let fonts = ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique"];
+    let fonts = ["Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique", "Courier"];
     let mut objects: Vec<Vec<u8>> = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
         format!(
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {:.1} {:.1}] /Contents 4 0 R \
-             /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R >> >> >>",
+             /Resources << /Font << /F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R >> >> >>",
             b.w, b.h
         )
         .into_bytes(),

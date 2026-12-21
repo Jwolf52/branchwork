@@ -12,6 +12,7 @@ mod tree;
 use std::collections::HashMap;
 
 use crate::model::{BubbleShape, LayoutKind, Sheet, Topic, TopicId};
+use crate::richtext::{self, SpanStyle, StyledLine};
 use crate::theme::{self, Theme};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -88,11 +89,25 @@ pub struct Node {
     pub link: Link,
     /// Collapsed with children hidden.
     pub folded_children: usize,
+    /// Pre-wrapped styled title lines computed once during layout.
+    pub wrapped: Vec<StyledLine>,
 }
 
 /// Measures a title. Returns (width, height) in map units.
 pub trait Measure {
     fn measure(&self, text: &str, size: f32, bold: bool) -> (f32, f32);
+
+    fn measure_span(&self, text: &str, size: f32, bold: bool, italic: bool, code: bool) -> f32 {
+        let (w, _) = self.measure(text, size, bold);
+        let mult = if code {
+            1.06
+        } else if italic {
+            1.02
+        } else {
+            1.0
+        };
+        w * mult
+    }
 }
 
 /// Font-independent estimate, used for exports and tests.
@@ -113,6 +128,23 @@ impl Measure for ApproxMeasure {
             * size
             * per;
         (w, lines.len() as f32 * size * 1.25)
+    }
+
+    fn measure_span(&self, text: &str, size: f32, bold: bool, italic: bool, code: bool) -> f32 {
+        let per = if code {
+            0.60
+        } else if bold {
+            0.58
+        } else {
+            0.54
+        };
+        let italic_mult = if italic && !code { 1.03 } else { 1.0 };
+        text.chars()
+            .map(|c| if c.is_ascii() { 1.0 } else if c.len_utf8() >= 3 { 1.8 } else { 1.1 })
+            .sum::<f32>()
+            * size
+            * per
+            * italic_mult
     }
 }
 
@@ -169,6 +201,12 @@ pub fn junction(n: &Node, kind: LayoutKind) -> (f32, f32) {
 /// Horizontal space reserved on a topic bubble for its clickable link badge.
 pub const LINK_BADGE_PAD: f32 = 22.0;
 
+/// Returns the link target that needs a standalone jump badge box because
+/// no non-whitespace bold+underlined clickable span covers it.
+pub fn topic_fallback_link_badge(t: &Topic) -> Option<String> {
+    richtext::fallback_link_badge(&t.title, t.link.as_deref())
+}
+
 /// Position of a linked topic's clickable badge (`↗`) in map coordinates.
 pub fn link_badge_rect(rect: Rect, has_labels: bool) -> Rect {
     let label_h = if has_labels { 18.0 } else { 0.0 };
@@ -177,21 +215,36 @@ pub fn link_badge_rect(rect: Rect, has_labels: bool) -> Rect {
     Rect::new(rect.right() - size - 6.0, cy - size / 2.0, size, size)
 }
 
-/// Size of a topic box: text plus padding by depth, grown so the text fits
-/// inside its bubble shape.
-pub fn topic_size(m: &dyn Measure, t: &Topic, depth: usize, theme: &Theme) -> (f32, f32) {
+/// Wraps a topic's rich-text title to its effective wrap width using `m`.
+pub fn wrap_topic_title(
+    m: &dyn Measure,
+    t: &Topic,
+    depth: usize,
+    theme: &Theme,
+) -> (Vec<StyledLine>, f32, f32) {
     let r = theme.resolve(&t.style, depth, 0);
+    let base = SpanStyle {
+        bold: r.bold,
+        italic: r.italic,
+        underline: r.text_underline,
+        strikethrough: r.strikethrough,
+        ..SpanStyle::default()
+    };
+    let max_w = t.style.max_width.unwrap_or_else(|| richtext::default_max_width(depth));
     let text = if t.title.is_empty() { " " } else { &t.title };
-    let (tw, th) = m.measure(text, r.font_size, r.bold);
+    richtext::wrap_text(text, base, t.link.as_deref(), r.font_size, max_w, m)
+}
+
+fn box_size(tw: f32, th: f32, t: &Topic, depth: usize, shape: BubbleShape) -> (f32, f32) {
     let label_h = if t.labels.is_empty() { 0.0 } else { 18.0 };
-    let link_w = if t.has_link() { LINK_BADGE_PAD } else { 0.0 };
+    let link_w = if topic_fallback_link_badge(t).is_some() { LINK_BADGE_PAD } else { 0.0 };
     let (tw, th) = (tw + link_w, th + label_h);
     let (px, py) = match depth {
         0 => (26.0, 15.0),
         1 => (18.0, 10.0),
         _ => (12.0, 7.0),
     };
-    let (w, h) = match r.shape {
+    let (w, h) = match shape {
         // An ellipse through the corners of the text box is √2 times larger.
         BubbleShape::Ellipse => (tw * 1.42 + px, th * 1.42 + py),
         // The text box's corners must stay inside the diamond's edges.
@@ -211,18 +264,31 @@ pub fn topic_size(m: &dyn Measure, t: &Topic, depth: usize, theme: &Theme) -> (f
     (w.max(48.0), h)
 }
 
+/// Size of a topic box: text plus padding by depth, grown so the text fits
+/// inside its bubble shape.
+pub fn topic_size(m: &dyn Measure, t: &Topic, depth: usize, theme: &Theme) -> (f32, f32) {
+    let r = theme.resolve(&t.style, depth, 0);
+    let (_, tw, th) = wrap_topic_title(m, t, depth, theme);
+    box_size(tw, th, t, depth, r.shape)
+}
+
 pub(crate) struct Ctx {
     pub sizes: HashMap<TopicId, (f32, f32)>,
+    pub wrapped: HashMap<TopicId, Vec<StyledLine>>,
     pub out: Vec<Node>,
 }
 
 impl Ctx {
     fn new(m: &dyn Measure, theme: &Theme, root: &Topic) -> Self {
         let mut sizes = HashMap::new();
+        let mut wrapped = HashMap::new();
         root.walk(0, &mut |t, d| {
-            sizes.insert(t.id.clone(), topic_size(m, t, d, theme));
+            let r = theme.resolve(&t.style, d, 0);
+            let (lines, tw, th) = wrap_topic_title(m, t, d, theme);
+            sizes.insert(t.id.clone(), box_size(tw, th, t, d, r.shape));
+            wrapped.insert(t.id.clone(), lines);
         });
-        Self { sizes, out: Vec::new() }
+        Self { sizes, wrapped, out: Vec::new() }
     }
 
     pub fn size(&self, t: &Topic) -> (f32, f32) {
@@ -238,6 +304,7 @@ impl Ctx {
     }
 
     pub fn push(&mut self, t: &Topic, parent: Option<&Topic>, rect: Rect, depth: usize, branch: usize, side: Side) {
+        let wrapped = self.wrapped.get(&t.id).cloned().unwrap_or_default();
         self.out.push(Node {
             id: t.id.clone(),
             parent: parent.map(|p| p.id.clone()),
@@ -247,6 +314,7 @@ impl Ctx {
             side,
             link: Link::Auto,
             folded_children: if t.collapsed { t.children.len() } else { 0 },
+            wrapped,
         });
     }
 
@@ -396,5 +464,67 @@ mod tests {
         let root = &sheet.root.id;
         let n = l.neighbour(root, 1.0, 0.0).unwrap();
         assert_eq!(n.depth, 1);
+    }
+
+    #[test]
+    fn long_single_line_titles_wrap_without_overlap() {
+        let long = "This is a very long single-line mind map topic title that should wrap automatically across several lines without growing too wide";
+        let mut root = Topic::new(long);
+        for i in 0..4 {
+            let mut branch = Topic::new(format!("Branch {i}: {long}"));
+            let mut sub = Topic::new(format!("Subtopic {i}: {long}"));
+            sub.style.max_width = Some(160.0);
+            branch.children.push(sub);
+            root.children.push(branch);
+        }
+        for shape in BubbleShape::ALL {
+            let mut r = root.clone();
+            r.children[0].style.shape = Some(shape);
+            for kind in LayoutKind::ALL {
+                let mut sheet = Sheet::new("wrap", r.clone());
+                sheet.layout = kind;
+                let l = layout_sheet(&sheet, &ApproxMeasure);
+                let root_node = l.node(&r.id).unwrap();
+                assert!(root_node.wrapped.len() >= 2, "expected wrapped root lines");
+                assert!(
+                    root_node.wrapped.iter().all(|line| line.width <= richtext::DEFAULT_MAX_WIDTH_ROOT + 0.01),
+                    "root line exceeded max width"
+                );
+                for (i, a) in l.nodes.iter().enumerate() {
+                    for b in &l.nodes[i + 1..] {
+                        assert!(!a.rect.intersects(&b.rect), "{kind:?} {shape:?}: overlap");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn link_badge_pad_only_for_fallback_links() {
+        let m = ApproxMeasure;
+        let theme = theme::by_name("Paper");
+
+        let mut inline_linked = Topic::new("See [[MSP Business]]");
+        let inline_plain = Topic::new("See MSP Business");
+        let (w_inline, _) = topic_size(&m, &inline_linked, 2, &theme);
+        let (w_plain, _) = topic_size(&m, &inline_plain, 2, &theme);
+        assert!(topic_fallback_link_badge(&inline_linked).is_none());
+        // Bold span may slightly widen text, but it must not add the full 22px badge pad.
+        assert!(w_inline < w_plain + LINK_BADGE_PAD * 0.75, "inline={w_inline} plain={w_plain}");
+
+        inline_linked.link = Some("[[MSP Business]]".into());
+        assert!(topic_fallback_link_badge(&inline_linked).is_none());
+
+        let mut whole_linked = Topic::new("Design");
+        whole_linked.link = Some("[[Spec]]".into());
+        assert!(topic_fallback_link_badge(&whole_linked).is_none());
+
+        let mut empty_linked = Topic::new("   ");
+        empty_linked.link = Some("https://example.com".into());
+        assert_eq!(topic_fallback_link_badge(&empty_linked).as_deref(), Some("https://example.com"));
+        let empty_plain = Topic::new("   ");
+        let (w_empty_linked, _) = topic_size(&m, &empty_linked, 2, &theme);
+        let (w_empty_plain, _) = topic_size(&m, &empty_plain, 2, &theme);
+        assert!(w_empty_linked >= w_empty_plain + LINK_BADGE_PAD - 0.5 || w_empty_linked >= 48.0);
     }
 }

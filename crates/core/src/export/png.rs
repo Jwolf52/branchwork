@@ -29,3 +29,29 @@ pub fn svg_to_png(svg: &str, scale: f32) -> Result<Vec<u8>, String> {
 pub fn export_png(sheet: &Sheet, scale: f32) -> Result<Vec<u8>, String> {
     svg_to_png(&super::svg::export_svg(sheet), scale)
 }
+
+fn render_icon_pixmap(svg: &str, px: u32) -> Result<tiny_skia::Pixmap, String> {
+    let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).map_err(|e| e.to_string())?;
+    let mut pm = tiny_skia::Pixmap::new(px, px).ok_or("invalid icon size")?;
+    let s = px as f32 / tree.size().width().max(1.0);
+    resvg::render(&tree, tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
+    Ok(pm)
+}
+
+/// Renders a square geometric icon SVG to PNG bytes at `px × px` (no system font scan).
+pub fn icon_svg_to_png(svg: &str, px: u32) -> Result<Vec<u8>, String> {
+    render_icon_pixmap(svg, px)?.encode_png().map_err(|e| e.to_string())
+}
+
+/// Renders a square geometric icon SVG to straight (non-premultiplied) RGBA bytes at `px × px`.
+pub fn icon_svg_to_rgba(svg: &str, px: u32) -> Result<Vec<u8>, String> {
+    let pm = render_icon_pixmap(svg, px)?;
+    Ok(pm
+        .pixels()
+        .iter()
+        .flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        })
+        .collect())
+}

@@ -6,7 +6,7 @@
 
 use eframe::egui::{self, Event, Key, Modifiers};
 
-use crate::{canvas, App, Area, Pending, View};
+use crate::{canvas, App, Area, FormatAction, View};
 
 /// Fallback title the text importer uses when pasted text has several
 /// top-level lines; we paste those as separate topics.
@@ -19,6 +19,46 @@ fn key(ctx: &egui::Context, m: Modifiers, k: Key) -> bool {
 const CMD_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
 
 pub fn handle(app: &mut App, ctx: &egui::Context) {
+    // Browser-style tab shortcuts are always active (commit any active edit first).
+    let tab_nav = std::mem::take(&mut app.tab_nav);
+    if !tab_nav.is_empty() {
+        app.end_edit(ctx, true);
+        for delta in tab_nav {
+            if delta > 0 {
+                app.next_tab(ctx);
+            } else if delta < 0 {
+                app.prev_tab(ctx);
+            }
+        }
+        return;
+    }
+    if key(ctx, CMD_SHIFT, Key::T) {
+        app.end_edit(ctx, true);
+        app.reopen_closed_tab(ctx);
+        return;
+    }
+    if key(ctx, Modifiers::COMMAND, Key::T) {
+        app.end_edit(ctx, true);
+        app.new_tab(ctx);
+        return;
+    }
+    if key(ctx, Modifiers::COMMAND, Key::W) {
+        app.end_edit(ctx, true);
+        let idx = app.active_tab;
+        app.request_close_tab(ctx, idx);
+        return;
+    }
+    if key(ctx, Modifiers::COMMAND, Key::PageDown) {
+        app.end_edit(ctx, true);
+        app.next_tab(ctx);
+        return;
+    }
+    if key(ctx, Modifiers::COMMAND, Key::PageUp) {
+        app.end_edit(ctx, true);
+        app.prev_tab(ctx);
+        return;
+    }
+
     // File and vault navigation shortcuts work even while typing.
     if key(ctx, CMD_SHIFT, Key::S) {
         app.save_as(ctx);
@@ -30,12 +70,14 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         app.open_vault_dialog(ctx);
     }
     if key(ctx, Modifiers::COMMAND, Key::O) {
-        app.guard(ctx, Pending::Open);
+        app.open_dialog(ctx);
+        return;
     }
     if key(ctx, Modifiers::COMMAND, Key::N) {
-        app.guard(ctx, Pending::New);
+        app.new_tab(ctx);
+        return;
     }
-    if key(ctx, Modifiers::COMMAND, Key::B) {
+    if key(ctx, CMD_SHIFT, Key::B) {
         app.show_vault_panel = !app.show_vault_panel;
     }
     if key(ctx, Modifiers::COMMAND, Key::P) {
@@ -45,8 +87,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     }
     if key(ctx, Modifiers::COMMAND, Key::L) {
         app.end_edit(ctx, true);
-        let sel = app.selected.clone();
-        app.vault.open_link_picker(sel);
+        let sel = app.tab().selected.clone();
+        app.vault.toggle_link_picker(sel);
         return;
     }
     if key(ctx, Modifiers::ALT, Key::ArrowLeft) {
@@ -64,6 +106,26 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         return;
     }
 
+    // Topic formatting shortcuts (check Ctrl+Shift combos before Ctrl-only).
+    if key(ctx, CMD_SHIFT, Key::X) {
+        app.apply_format_action(ctx, FormatAction::Strikethrough);
+    }
+    if key(ctx, CMD_SHIFT, Key::H) {
+        app.apply_format_action(ctx, FormatAction::Highlight);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::B) {
+        app.apply_format_action(ctx, FormatAction::Bold);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::I) {
+        app.apply_format_action(ctx, FormatAction::Italic);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::U) {
+        app.apply_format_action(ctx, FormatAction::Underline);
+    }
+    if key(ctx, Modifiers::COMMAND, Key::Backtick) {
+        app.apply_format_action(ctx, FormatAction::Code);
+    }
+
     if key(ctx, CMD_SHIFT, Key::Z) || key(ctx, Modifiers::COMMAND, Key::Y) {
         app.redo(ctx);
     }
@@ -71,7 +133,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         app.undo(ctx);
     }
     if key(ctx, Modifiers::COMMAND, Key::Num0) {
-        app.fit_pending = true;
+        app.tab_mut().fit_pending = true;
     }
     if key(ctx, Modifiers::COMMAND, Key::Plus) || key(ctx, Modifiers::COMMAND, Key::Equals) {
         canvas::zoom_step(app, 1.2);
@@ -85,10 +147,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         (Key::Num3, View::Outline, Area::Outline),
     ] {
         if key(ctx, Modifiers::COMMAND, k) {
-            app.view = view;
-            app.area = area;
-            app.reveal_map = true;
-            app.reveal_outline = true;
+            let tab = app.tab_mut();
+            tab.view = view;
+            tab.area = area;
+            tab.reveal_map = true;
+            tab.reveal_outline = true;
         }
     }
 
@@ -105,9 +168,9 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
 
     handle_tabs(app, ctx);
 
-    let sel = app.selected.clone();
+    let sel = app.tab().selected.clone();
     if key(ctx, Modifiers::COMMAND, Key::Enter) {
-        if let Some(link) = app.ed.topic(&sel).and_then(|t| t.effective_link()) {
+        if let Some(link) = app.tab().ed.topic(&sel).and_then(|t| t.effective_link()) {
             app.follow_link(ctx, &link);
         }
         return;
@@ -122,29 +185,30 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         delete(app);
     }
     if key(ctx, Modifiers::NONE, Key::F2) {
-        app.begin_edit(sel.clone(), app.area, None);
+        let area = app.tab().area;
+        app.begin_edit(sel.clone(), area, None);
         return;
     }
     if key(ctx, Modifiers::NONE, Key::Space) {
         toggle_fold(app);
     }
     if key(ctx, Modifiers::COMMAND, Key::A) {
-        let all = app.ed.root().visible_order().into_iter().map(|(id, _)| id).collect();
+        let all = app.tab().ed.root().visible_order().into_iter().map(|(id, _)| id).collect();
         app.select_many(all, false);
     }
     if key(ctx, Modifiers::NONE, Key::Escape) {
-        app.multi.clear();
+        app.tab_mut().multi.clear();
     }
 
     // Move topics among siblings.
     if key(ctx, Modifiers::ALT, Key::ArrowUp) {
-        app.ed.shift(&sel, -1);
+        app.tab_mut().ed.shift(&sel, -1);
     }
     if key(ctx, Modifiers::ALT, Key::ArrowDown) {
-        app.ed.shift(&sel, 1);
+        app.tab_mut().ed.shift(&sel, 1);
     }
 
-    match app.area {
+    match app.tab().area {
         Area::Map => map_arrows(app, ctx),
         Area::Outline => outline_arrows(app, ctx),
     }
@@ -160,7 +224,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             .collect()
     });
     if !typed.is_empty() && !ctx.input(|i| i.modifiers.command) {
-        app.begin_edit(app.selected.clone(), app.area, Some(typed));
+        let (sel, area) = (app.tab().selected.clone(), app.tab().area);
+        app.begin_edit(sel, area, Some(typed));
     }
 }
 
@@ -168,19 +233,19 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
 pub fn handle_tabs(app: &mut App, _ctx: &egui::Context) {
     let tabs = std::mem::take(&mut app.tabs);
     for m in tabs {
-        let sel = app.selected.clone();
-        match (app.area, m.shift) {
+        let (sel, area) = (app.tab().selected.clone(), app.tab().area);
+        match (area, m.shift) {
             (Area::Map, false) => add_child(app),
             (Area::Map, true) => {
-                if let Some(id) = app.ed.add_parent(&sel, "Topic") {
+                if let Some(id) = app.tab_mut().ed.add_parent(&sel, "Topic") {
                     app.begin_edit(id, Area::Map, None);
                 }
             }
             (Area::Outline, false) => {
-                app.ed.indent(&sel);
+                app.tab_mut().ed.indent(&sel);
             }
             (Area::Outline, true) => {
-                app.ed.outdent(&sel);
+                app.tab_mut().ed.outdent(&sel);
             }
         }
     }
@@ -195,8 +260,8 @@ fn map_arrows(app: &mut App, ctx: &egui::Context) {
     ];
     for (k, dx, dy) in dirs {
         if key(ctx, Modifiers::NONE, k) {
-            let layout = bw_core::layout::layout_sheet(app.ed.sheet(), &canvas::EguiMeasure(ctx));
-            if let Some(n) = layout.neighbour(&app.selected, dx, dy) {
+            let layout = bw_core::layout::layout_sheet(app.tab().ed.sheet(), &canvas::EguiMeasure(ctx));
+            if let Some(n) = layout.neighbour(&app.tab().selected, dx, dy) {
                 let id = n.id.clone();
                 app.select(id);
             }
@@ -205,27 +270,27 @@ fn map_arrows(app: &mut App, ctx: &egui::Context) {
 }
 
 fn outline_arrows(app: &mut App, ctx: &egui::Context) {
-    let order = app.ed.root().visible_order();
-    let Some(pos) = order.iter().position(|(id, _)| *id == app.selected) else { return };
+    let order = app.tab().ed.root().visible_order();
+    let Some(pos) = order.iter().position(|(id, _)| *id == app.tab().selected) else { return };
     if key(ctx, Modifiers::NONE, Key::ArrowUp) && pos > 0 {
         app.select(order[pos - 1].0.clone());
     }
     if key(ctx, Modifiers::NONE, Key::ArrowDown) && pos + 1 < order.len() {
         app.select(order[pos + 1].0.clone());
     }
-    let sel = app.selected.clone();
-    let (has_kids, collapsed) = app.ed.topic(&sel).map(|t| (!t.children.is_empty(), t.collapsed)).unwrap_or_default();
+    let sel = app.tab().selected.clone();
+    let (has_kids, collapsed) = app.tab().ed.topic(&sel).map(|t| (!t.children.is_empty(), t.collapsed)).unwrap_or_default();
     if key(ctx, Modifiers::NONE, Key::ArrowLeft) {
         if has_kids && !collapsed {
-            app.ed.set_collapsed(&sel, true);
-        } else if let Some((p, _)) = app.ed.root().parent_of(&sel) {
+            app.tab_mut().ed.set_collapsed(&sel, true);
+        } else if let Some((p, _)) = app.tab().ed.root().parent_of(&sel) {
             app.select(p);
         }
     }
     if key(ctx, Modifiers::NONE, Key::ArrowRight) && has_kids {
         if collapsed {
-            app.ed.set_collapsed(&sel, false);
-        } else if let Some(c) = app.ed.topic(&sel).and_then(|t| t.children.first()) {
+            app.tab_mut().ed.set_collapsed(&sel, false);
+        } else if let Some(c) = app.tab().ed.topic(&sel).and_then(|t| t.children.first()) {
             let id = c.id.clone();
             app.select(id);
         }
@@ -233,20 +298,23 @@ fn outline_arrows(app: &mut App, ctx: &egui::Context) {
 }
 
 pub fn add_child(app: &mut App) {
-    if let Some(id) = app.ed.add_child(&app.selected.clone(), "Topic") {
-        app.begin_edit(id, app.area, None);
+    let (sel, area) = (app.tab().selected.clone(), app.tab().area);
+    if let Some(id) = app.tab_mut().ed.add_child(&sel, "Topic") {
+        app.begin_edit(id, area, None);
     }
 }
 
 pub fn add_sibling(app: &mut App) {
-    if let Some(id) = app.ed.add_sibling(&app.selected.clone(), "Topic") {
-        app.begin_edit(id, app.area, None);
+    let (sel, area) = (app.tab().selected.clone(), app.tab().area);
+    if let Some(id) = app.tab_mut().ed.add_sibling(&sel, "Topic") {
+        app.begin_edit(id, area, None);
     }
 }
 
 /// Deletes every selected topic (the central topic stays).
 pub fn delete(app: &mut App) {
-    if let Some(next) = app.ed.delete_many(&app.selection()) {
+    let sel = app.selection();
+    if let Some(next) = app.tab_mut().ed.delete_many(&sel) {
         app.select(next);
     }
 }
@@ -256,20 +324,26 @@ pub fn toggle_fold(app: &mut App) {
     let sel = app.selection();
     let all_folded = sel
         .iter()
-        .filter_map(|id| app.ed.topic(id))
+        .filter_map(|id| app.tab().ed.topic(id))
         .filter(|t| !t.children.is_empty())
         .all(|t| t.collapsed);
-    app.ed.set_collapsed_many(&sel, !all_folded);
+    app.tab_mut().ed.set_collapsed_many(&sel, !all_folded);
     // Topics hidden inside a folded one can't stay selected.
-    let ed = &app.ed;
-    let visible: Vec<_> = sel.iter().filter(|s| !sel.iter().any(|o| o != *s && ed.topic(o).is_some_and(|t| t.collapsed && t.contains(s)))).cloned().collect();
+    let visible: Vec<_> = {
+        let ed = &app.tab().ed;
+        sel.iter()
+            .filter(|s| !sel.iter().any(|o| o != *s && ed.topic(o).is_some_and(|t| t.collapsed && t.contains(s))))
+            .cloned()
+            .collect()
+    };
     if visible.len() != sel.len() {
         app.select_many(visible, false);
     }
 }
 
 pub fn copy(app: &mut App, ctx: &egui::Context) {
-    if let Some(t) = app.ed.topic(&app.selected) {
+    let sel = app.tab().selected.clone();
+    if let Some(t) = app.tab().ed.topic(&sel) {
         let t = t.clone();
         // Also put an indented outline on the system clipboard for other apps.
         ctx.copy_text(bw_core::io::text::export(&t));
@@ -278,19 +352,21 @@ pub fn copy(app: &mut App, ctx: &egui::Context) {
 }
 
 pub fn cut(app: &mut App, ctx: &egui::Context) {
-    if app.selected == app.ed.root().id {
+    let (sel, root_id) = (app.tab().selected.clone(), app.tab().ed.root().id.clone());
+    if sel == root_id {
         return;
     }
     // Only the main selected topic is copied, so only it is removed.
     copy(app, ctx);
-    if let Some(next) = app.ed.delete(&app.selected.clone()) {
+    if let Some(next) = app.tab_mut().ed.delete(&sel) {
         app.select(next);
     }
 }
 
 pub fn paste(app: &mut App) {
     let Some(t) = app.clipboard.clone() else { return };
-    if let Some(id) = app.ed.paste(&app.selected.clone(), &t) {
+    let sel = app.tab().selected.clone();
+    if let Some(id) = app.tab_mut().ed.paste(&sel, &t) {
         app.select(id);
     }
 }
@@ -319,17 +395,17 @@ fn paste_text(app: &mut App, text: &str) {
     } else {
         bw_core::io::text::import(text, PASTE_WRAPPER)
     };
-    if is_md && tree.title != PASTE_WRAPPER && app.ed.root().children.is_empty() {
-        let id = app.ed.replace_root(&tree);
+    if is_md && tree.title != PASTE_WRAPPER && app.tab().ed.root().children.is_empty() {
+        let id = app.tab_mut().ed.replace_root(&tree);
         app.select(id);
-        app.fit_pending = true;
+        app.tab_mut().fit_pending = true;
         return;
     }
     let parts = if tree.title == PASTE_WRAPPER { tree.children } else { vec![tree] };
-    let parent = app.selected.clone();
+    let parent = app.tab().selected.clone();
     let mut last = None;
     for p in &parts {
-        last = app.ed.paste(&parent, p);
+        last = app.tab_mut().ed.paste(&parent, p);
     }
     if let Some(id) = last {
         app.select(id);

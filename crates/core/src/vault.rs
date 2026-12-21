@@ -418,6 +418,7 @@ pub fn resolve_link(
 
 /// Scans `.md` files in the vault and returns every map that links to `target`.
 pub fn find_backlinks(target: &Path, vault_root: &Path, all_files: &[VaultFileRef]) -> Vec<Backlink> {
+    const MAX_BACKLINK_FILE_BYTES: u64 = 10 * 1024 * 1024;
     let target_norm = normalize_path(target);
     let target_canon = std::fs::canonicalize(target).ok();
     let same_file = |p: &Path| {
@@ -428,6 +429,9 @@ pub fn find_backlinks(target: &Path, vault_root: &Path, all_files: &[VaultFileRe
     let mut out = Vec::new();
     for f in all_files {
         if f.format != Format::Markdown || same_file(&f.path) {
+            continue;
+        }
+        if std::fs::metadata(&f.path).is_ok_and(|m| m.len() > MAX_BACKLINK_FILE_BYTES) {
             continue;
         }
         let Ok(text) = std::fs::read_to_string(&f.path) else { continue };

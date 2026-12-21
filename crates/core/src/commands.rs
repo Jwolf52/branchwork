@@ -5,16 +5,21 @@
 //! Continuous edits (typing a title, dragging a colour slider) pass a
 //! coalescing tag so that one gesture becomes one undo step.
 
+use std::collections::VecDeque;
+
 use crate::model::{Document, EdgeStyle, LayoutKind, Sheet, Topic, TopicId, TopicStyle};
 
 const MAX_UNDO: usize = 200;
+const MAX_REDO: usize = 200;
+const MIN_UNDO_STEPS: usize = 10;
+const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct Editor {
     pub doc: Document,
     pub active: usize,
-    undo: Vec<(Document, usize)>,
-    redo: Vec<(Document, usize)>,
+    undo: VecDeque<(Document, usize)>,
+    redo: VecDeque<(Document, usize)>,
     last_tag: Option<String>,
     /// Increases on every change; compare with a saved value to know if dirty.
     pub revision: u64,
@@ -28,7 +33,7 @@ impl Default for Editor {
 
 impl Editor {
     pub fn new(doc: Document) -> Self {
-        Self { doc, active: 0, undo: Vec::new(), redo: Vec::new(), last_tag: None, revision: 0 }
+        Self { doc, active: 0, undo: VecDeque::new(), redo: VecDeque::new(), last_tag: None, revision: 0 }
     }
 
     pub fn sheet(&self) -> &Sheet {
@@ -55,6 +60,40 @@ impl Editor {
         !self.redo.is_empty()
     }
 
+    fn trim_history(&mut self) {
+        let mut total_bytes: usize = self
+            .undo
+            .iter()
+            .chain(self.redo.iter())
+            .map(|(d, _)| d.approx_bytes())
+            .sum();
+
+        while self.undo.len() > MAX_UNDO
+            || (self.undo.len() > MIN_UNDO_STEPS && total_bytes > MAX_HISTORY_BYTES)
+        {
+            if let Some((evicted, _)) = self.undo.pop_front() {
+                total_bytes = total_bytes.saturating_sub(evicted.approx_bytes());
+            } else {
+                break;
+            }
+        }
+
+        while self.redo.len() > MAX_REDO || (!self.redo.is_empty() && total_bytes > MAX_HISTORY_BYTES) {
+            if let Some((evicted, _)) = self.redo.pop_front() {
+                total_bytes = total_bytes.saturating_sub(evicted.approx_bytes());
+            } else {
+                break;
+            }
+        }
+
+        if self.undo.capacity() > self.undo.len().saturating_mul(4).max(32) {
+            self.undo.shrink_to_fit();
+        }
+        if self.redo.capacity() > self.redo.len().saturating_mul(4).max(32) {
+            self.redo.shrink_to_fit();
+        }
+    }
+
     /// Snapshot before an edit. With a tag, repeated edits with the same tag
     /// share one snapshot.
     fn checkpoint(&mut self, tag: Option<&str>) {
@@ -65,11 +104,12 @@ impl Editor {
             }
         }
         self.last_tag = tag.map(str::to_string);
-        self.undo.push((self.doc.clone(), self.active));
-        if self.undo.len() > MAX_UNDO {
-            self.undo.remove(0);
-        }
+        self.undo.push_back((self.doc.clone(), self.active));
         self.redo.clear();
+        if self.redo.capacity() > 32 {
+            self.redo.shrink_to_fit();
+        }
+        self.trim_history();
     }
 
     /// End any coalescing gesture so the next edit gets its own undo step.
@@ -78,20 +118,22 @@ impl Editor {
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some((doc, active)) = self.undo.pop() else { return false };
-        self.redo.push((std::mem::replace(&mut self.doc, doc), self.active));
+        let Some((doc, active)) = self.undo.pop_back() else { return false };
+        self.redo.push_back((std::mem::replace(&mut self.doc, doc), self.active));
         self.active = active.min(self.doc.sheets.len() - 1);
         self.last_tag = None;
         self.revision += 1;
+        self.trim_history();
         true
     }
 
     pub fn redo(&mut self) -> bool {
-        let Some((doc, active)) = self.redo.pop() else { return false };
-        self.undo.push((std::mem::replace(&mut self.doc, doc), self.active));
+        let Some((doc, active)) = self.redo.pop_back() else { return false };
+        self.undo.push_back((std::mem::replace(&mut self.doc, doc), self.active));
         self.active = active.min(self.doc.sheets.len() - 1);
         self.last_tag = None;
         self.revision += 1;
+        self.trim_history();
         true
     }
 
@@ -114,11 +156,12 @@ impl Editor {
                 if self.doc != before.0 {
                     self.revision += 1;
                     self.last_tag = None;
-                    self.undo.push(before);
-                    if self.undo.len() > MAX_UNDO {
-                        self.undo.remove(0);
-                    }
+                    self.undo.push_back(before);
                     self.redo.clear();
+                    if self.redo.capacity() > 32 {
+                        self.redo.shrink_to_fit();
+                    }
+                    self.trim_history();
                 } else if self.active != before.1 {
                     self.last_tag = None;
                 }
@@ -659,5 +702,23 @@ mod tests {
         assert!(!ed.delete_sheet(0));
         ed.undo();
         assert_eq!(ed.doc.sheets.len(), 2);
+    }
+
+    #[test]
+    fn history_byte_budget_evicts_old_entries_and_keeps_min_undo() {
+        let mut root = Topic::new("Big");
+        // ~1.5 MiB per snapshot so >11 snapshots exceed 16 MiB budget.
+        root.notes = Some("x".repeat(1_500_000));
+        let mut ed = Editor::new(Document::from_root(root));
+        let root_id = ed.root().id.clone();
+
+        for i in 0..16 {
+            ed.set_title(&root_id, &format!("Big {i}"));
+            ed.break_coalescing();
+        }
+        assert!(ed.undo.len() >= MIN_UNDO_STEPS, "expected >= {MIN_UNDO_STEPS} undo steps, got {}", ed.undo.len());
+        assert!(ed.undo.len() <= 12, "expected byte budget eviction, got {} undo steps", ed.undo.len());
+        let total: usize = ed.undo.iter().map(|(d, _)| d.approx_bytes()).sum();
+        assert!(total <= MAX_HISTORY_BYTES + 2_000_000, "unexpected total bytes: {total}");
     }
 }

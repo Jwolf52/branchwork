@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-use crate::model::{BubbleShape, Color, Topic, TopicId, TopicStyle};
+use crate::model::{BubbleShape, Color, TextAlign, Topic, TopicId, TopicStyle};
 
 pub const OMARCHY_THEME: &str = "Omarchy";
 pub const DEFAULT_THEME: &str = OMARCHY_THEME;
@@ -368,9 +369,99 @@ impl OmarchyPalette {
             border_width: if self.light { 1.5 } else { 2.0 },
             line_width: 2.0,
             font_sizes: [22.0, 16.0, 14.0],
-            radius: (self.rounding as f32).clamp(0.0, 16.0),
+            radius: (self.rounding as f32).clamp(8.0, 16.0),
             underline_subtopics: false,
         }
+    }
+
+    /// Renders the "Clean Fork" Branchwork app icon SVG styled from this palette.
+    pub fn app_icon_svg(&self) -> String {
+        let th = self.to_map_theme();
+        let bg = self.background;
+        let surface = if color_distance_sq(self.lighter_background, bg) >= 64 {
+            self.lighter_background
+        } else if self.light {
+            bg.shade(-0.06)
+        } else {
+            bg.shade(0.10)
+        };
+        let border = if color_distance_sq(self.muted, surface) >= 64 {
+            self.muted
+        } else if self.light {
+            surface.shade(-0.14)
+        } else {
+            surface.shade(0.16)
+        };
+        let accent = self.accent;
+        // Pick two branch colours distinct from the accent (matching the map theme palette).
+        let c1 = th.branches.first().copied().unwrap_or(self.cyan);
+        let c3 = th
+            .branches
+            .iter()
+            .copied()
+            .find(|&b| color_distance_sq(b, c1) >= 400 && color_distance_sq(b, accent) >= 400)
+            .or_else(|| th.branches.get(1).copied())
+            .unwrap_or(self.magenta);
+
+        format!(
+            concat!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">"#, "\n",
+                r#"  <!-- Branchwork Clean Fork icon (themed from Omarchy palette) -->"#, "\n",
+                r#"  <rect x="10" y="10" width="236" height="236" rx="56" fill="{surface}" stroke="{border}" stroke-width="6"/>"#, "\n",
+                r#"  <rect x="20" y="20" width="216" height="216" rx="46" fill="{bg}"/>"#, "\n",
+                r#"  <g fill="none" stroke-linecap="round" stroke-width="14">"#, "\n",
+                r#"    <path d="M88 128 C128 128 130 72 174 72" stroke="{c1}"/>"#, "\n",
+                r#"    <path d="M88 128 L174 128" stroke="{accent}"/>"#, "\n",
+                r#"    <path d="M88 128 C128 128 130 184 174 184" stroke="{c3}"/>"#, "\n",
+                r#"  </g>"#, "\n",
+                r#"  <circle cx="80" cy="128" r="30" fill="{accent}"/>"#, "\n",
+                r#"  <circle cx="80" cy="128" r="12" fill="{bg}"/>"#, "\n",
+                r#"  <circle cx="182" cy="72" r="17" fill="{c1}"/>"#, "\n",
+                r#"  <circle cx="182" cy="128" r="17" fill="{accent}"/>"#, "\n",
+                r#"  <circle cx="182" cy="184" r="17" fill="{c3}"/>"#, "\n",
+                r#"</svg>"#, "\n",
+            ),
+            surface = surface.to_hex(),
+            border = border.to_hex(),
+            bg = bg.to_hex(),
+            c1 = c1.to_hex(),
+            accent = accent.to_hex(),
+            c3 = c3.to_hex(),
+        )
+    }
+
+    /// Matte Black fallback palette (default icon colours when not following an Omarchy theme).
+    pub fn matte_black_fallback() -> Self {
+        Self::parse_colors_toml(
+            "mode = \"dark\"\n\
+             background = \"#121212\"\n\
+             lighter_background = \"#1e1e1e\"\n\
+             muted = \"#333333\"\n\
+             foreground = \"#bebebe\"\n\
+             accent = \"#e68e0d\"\n\
+             cyan = \"#ffc107\"\n\
+             yellow = \"#ffc107\"\n\
+             green = \"#ffc107\"\n\
+             red = \"#d35f5f\"\n\
+             magenta = \"#d35f5f\"\n\
+             blue = \"#e68e0d\"\n",
+            false,
+        )
+    }
+
+    /// Clean light fallback palette (used when UI theme is explicitly set to Light).
+    pub fn light_fallback() -> Self {
+        Self::parse_colors_toml(
+            "mode = \"light\"\n\
+             background = \"#f6f7f9\"\n\
+             lighter_background = \"#e5e9f0\"\n\
+             muted = \"#cbd2de\"\n\
+             foreground = \"#1f2937\"\n\
+             accent = \"#2563eb\"\n\
+             cyan = \"#0d9488\"\n\
+             magenta = \"#7c3aed\"\n",
+            true,
+        )
     }
 }
 
@@ -434,7 +525,7 @@ fn builtin_themes() -> &'static [Theme] {
                 border_width: 2.0,
                 line_width: 2.0,
                 font_sizes: [22.0, 16.0, 14.0],
-                radius: 0.0,
+                radius: 8.0,
                 underline_subtopics: false,
             },
             Theme {
@@ -514,23 +605,69 @@ fn builtin_themes() -> &'static [Theme] {
 /// Display label for a theme name in UI pickers.
 pub fn display_label(name: &str) -> &str {
     if name.eq_ignore_ascii_case(OMARCHY_THEME) {
-        "Omarchy (live)"
+        "System (Omarchy)"
     } else {
         name
     }
 }
 
+/// How the default map canvas theme (`"Omarchy"`) resolves relative to the
+/// app's 3-mode interface theme (`System`, `Light`, `Dark`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SystemCanvasMode {
+    FollowSystem,
+    Light,
+    Dark,
+}
+
+static SYSTEM_CANVAS_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets how the default map canvas theme resolves when the app switches
+/// between `System`, `Light`, and `Dark` interface modes.
+pub fn set_system_canvas_mode(mode: SystemCanvasMode) {
+    let v = match mode {
+        SystemCanvasMode::FollowSystem => 0,
+        SystemCanvasMode::Light => 1,
+        SystemCanvasMode::Dark => 2,
+    };
+    SYSTEM_CANVAS_MODE.store(v, Ordering::Relaxed);
+}
+
+pub fn system_canvas_mode() -> SystemCanvasMode {
+    match SYSTEM_CANVAS_MODE.load(Ordering::Relaxed) {
+        1 => SystemCanvasMode::Light,
+        2 => SystemCanvasMode::Dark,
+        _ => SystemCanvasMode::FollowSystem,
+    }
+}
+
+fn resolve_system_theme(mode: SystemCanvasMode, omarchy_theme: &Theme) -> Theme {
+    match mode {
+        SystemCanvasMode::FollowSystem => omarchy_theme.clone(),
+        SystemCanvasMode::Light => builtin_themes()
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case("Paper"))
+            .cloned()
+            .unwrap_or_else(|| omarchy_theme.clone()),
+        SystemCanvasMode::Dark => builtin_themes()
+            .iter()
+            .find(|t| t.name.eq_ignore_ascii_case("Midnight"))
+            .cloned()
+            .unwrap_or_else(|| omarchy_theme.clone()),
+    }
+}
+
 /// Returns the resolved [`Theme`] for `name`. Unknown names fall back to the
-/// live Omarchy theme (matching `DEFAULT_THEME`).
+/// system canvas theme (matching `DEFAULT_THEME` and [`SystemCanvasMode`]).
 pub fn by_name(name: &str) -> Theme {
     if name.eq_ignore_ascii_case(OMARCHY_THEME) {
-        return ensure_omarchy_cached().1;
+        return resolve_system_theme(system_canvas_mode(), &ensure_omarchy_cached().1);
     }
     builtin_themes()
         .iter()
         .find(|t| t.name.eq_ignore_ascii_case(name))
         .cloned()
-        .unwrap_or_else(|| ensure_omarchy_cached().1)
+        .unwrap_or_else(|| resolve_system_theme(system_canvas_mode(), &ensure_omarchy_cached().1))
 }
 
 /// Canonical spelling of a theme name, if valid.
@@ -547,6 +684,10 @@ pub struct Resolved {
     pub font_size: f32,
     pub bold: bool,
     pub italic: bool,
+    pub text_underline: bool,
+    pub strikethrough: bool,
+    pub text_align: TextAlign,
+    pub max_width: Option<f32>,
     pub branch: Color,
     pub shape: BubbleShape,
     /// Draw only an underline instead of a box (`shape == Underline`).
@@ -581,6 +722,10 @@ impl Theme {
             font_size: style.font_size.unwrap_or(self.font_sizes[depth.min(2)]),
             bold: style.bold.unwrap_or(depth <= 1),
             italic: style.italic.unwrap_or(false),
+            text_underline: style.underline.unwrap_or(false),
+            strikethrough: style.strikethrough.unwrap_or(false),
+            text_align: style.text_align.unwrap_or(TextAlign::Center),
+            max_width: style.max_width,
             branch,
             shape,
             underline: shape == BubbleShape::Underline,
@@ -619,6 +764,48 @@ pub fn branch_indices(root: &Topic) -> Vec<(String, usize, usize)> {
         c.walk(1, &mut |t, d| out.push((t.id.clone(), d, i)));
     }
     out
+}
+
+/// Zero-allocation lookup of `(depth, main-branch index)` for a single topic.
+pub fn branch_index_of(root: &Topic, id: &str) -> Option<(usize, usize)> {
+    if root.id == id {
+        return Some((0, 0));
+    }
+    fn go(t: &Topic, id: &str, depth: usize, branch: usize) -> Option<(usize, usize)> {
+        if t.id == id {
+            return Some((depth, branch));
+        }
+        for c in &t.children {
+            if let Some(found) = go(c, id, depth + 1, branch) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    for (i, c) in root.children.iter().enumerate() {
+        if let Some(found) = go(c, id, 1, i) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Zero-allocation lookup of a topic's effective branch line colour, inheriting
+/// from the nearest ancestor that sets one.
+pub fn inherited_line_color(root: &Topic, id: &str) -> Option<Color> {
+    fn go(t: &Topic, id: &str, inherited: Option<Color>) -> Option<Option<Color>> {
+        let own = t.style.line_color.or(inherited);
+        if t.id == id {
+            return Some(own);
+        }
+        for c in &t.children {
+            if let Some(found) = go(c, id, own) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    go(root, id, None).flatten()
 }
 
 #[cfg(test)]
@@ -702,5 +889,78 @@ color6 = "#3d727d"
         assert_eq!(th.radius, 8.0);
         // Built-in themes still work.
         assert_eq!(by_name("Paper").background, c(0xfbfaf7));
+    }
+
+    #[test]
+    fn omarchy_rounding_has_minimum_radius() {
+        let th = OmarchyPalette { rounding: 0, ..Default::default() }.to_map_theme();
+        assert!(th.radius >= 8.0, "expected radius >= 8.0, got {}", th.radius);
+        assert_eq!(by_name("Matte").radius, 8.0);
+        assert_eq!(display_label(OMARCHY_THEME), "System (Omarchy)");
+    }
+
+    #[test]
+    fn system_canvas_mode_resolution() {
+        let live = OmarchyPalette {
+            background: c(0x04222b),
+            accent: c(0x17e0c8),
+            rounding: 10,
+            ..Default::default()
+        }
+        .to_map_theme();
+        assert_eq!(resolve_system_theme(SystemCanvasMode::FollowSystem, &live).background, c(0x04222b));
+        assert_eq!(resolve_system_theme(SystemCanvasMode::Light, &live).name, "Paper");
+        assert_eq!(resolve_system_theme(SystemCanvasMode::Dark, &live).name, "Midnight");
+    }
+
+    #[test]
+    fn zero_alloc_topic_lookups_match_full_maps() {
+        let mut root = Topic::new("Root");
+        root.style.line_color = Some(c(0x112233));
+        let mut b0 = Topic::new("Branch 0");
+        let b0c = Topic::new("Child 0");
+        let b0g = Topic::new("Grandchild 0");
+        let mut b0c = b0c;
+        b0c.children.push(b0g);
+        b0.children.push(b0c);
+
+        let mut b1 = Topic::new("Branch 1");
+        b1.style.line_color = Some(c(0xaa5500));
+        let b1c = Topic::new("Child 1");
+        b1.children.push(b1c);
+
+        root.children.push(b0);
+        root.children.push(b1);
+
+        let all_idx = branch_indices(&root);
+        let all_lines = line_colors(&root);
+        for (id, d, b) in &all_idx {
+            assert_eq!(branch_index_of(&root, id), Some((*d, *b)));
+            assert_eq!(inherited_line_color(&root, id), all_lines.get(id).copied());
+        }
+        assert_eq!(branch_index_of(&root, "missing"), None);
+        assert_eq!(inherited_line_color(&root, "missing"), None);
+    }
+
+    #[test]
+    fn app_icon_svg_uses_palette_colors_and_is_valid_xml() {
+        let dark = OmarchyPalette::parse_colors_toml(
+            "mode = \"dark\"\nbackground = \"#0B0C16\"\nlighter_background = \"#151828\"\nmuted = \"#2d3450\"\naccent = \"#82FB9C\"\ncyan = \"#7cf8f7\"\nblue = \"#829dd4\"\n",
+            false,
+        );
+        let svg = dark.app_icon_svg();
+        assert!(svg.contains("#0b0c16"));
+        assert!(svg.contains("#82fb9c"));
+        crate::io::parse_xml(&svg).expect("dark icon SVG parses as XML");
+
+        let light = OmarchyPalette::light_fallback().app_icon_svg();
+        assert!(light.contains("#2563eb"));
+        crate::io::parse_xml(&light).expect("light icon SVG parses as XML");
+
+        let matte = OmarchyPalette::matte_black_fallback().app_icon_svg();
+        for hex in ["#121212", "#1e1e1e", "#333333", "#e68e0d", "#ffc107", "#d35f5f"] {
+            assert!(matte.contains(hex), "expected Matte Black icon SVG to contain {hex}");
+        }
+        crate::io::parse_xml(&matte).expect("matte black icon SVG parses as XML");
     }
 }

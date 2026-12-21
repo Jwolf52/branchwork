@@ -155,6 +155,25 @@ impl EdgeStyle {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TextAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub const ALL: [TextAlign; 3] = [TextAlign::Left, TextAlign::Center, TextAlign::Right];
+    pub fn label(self) -> &'static str {
+        match self {
+            TextAlign::Left => "Left",
+            TextAlign::Center => "Center",
+            TextAlign::Right => "Right",
+        }
+    }
+}
+
 /// Per-topic overrides. `None` means "use the theme".
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TopicStyle {
@@ -170,6 +189,15 @@ pub struct TopicStyle {
     pub bold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub italic: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strikethrough: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_align: Option<TextAlign>,
+    /// Per-topic wrap width in map units.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_width: Option<f32>,
     /// Style of the lines from this topic to its children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line_style: Option<EdgeStyle>,
@@ -331,6 +359,17 @@ impl Topic {
             c.reassign_ids();
         }
     }
+
+    /// Rough heap + struct memory footprint in bytes, used to bound history caches.
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Topic>()
+            + self.id.len()
+            + self.title.len()
+            + self.notes.as_ref().map_or(0, String::len)
+            + self.link.as_ref().map_or(0, String::len)
+            + self.labels.iter().map(|l| std::mem::size_of::<String>() + l.len()).sum::<usize>()
+            + self.children.iter().map(Topic::approx_bytes).sum::<usize>()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -370,6 +409,14 @@ impl Sheet {
         ]);
         Self::new(format!("Sheet {n}"), root)
     }
+
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Sheet>()
+            + self.id.len()
+            + self.title.len()
+            + self.theme.len()
+            + self.root.approx_bytes()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -386,6 +433,10 @@ impl Default for Document {
 impl Document {
     pub fn from_root(root: Topic) -> Self {
         Self { sheets: vec![Sheet::new("Sheet 1", root)] }
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        std::mem::size_of::<Document>() + self.sheets.iter().map(Sheet::approx_bytes).sum::<usize>()
     }
 }
 

@@ -2,7 +2,8 @@
 //! PNG and PDF all draw the same scene, so they always match.
 
 use crate::layout::{Layout, Link, Node, Rect, Side};
-use crate::model::{BubbleShape, Color, EdgeStyle, Sheet, Topic};
+use crate::model::{BubbleShape, Color, EdgeStyle, Sheet, TextAlign, Topic};
+use crate::richtext::StyledLine;
 use crate::theme;
 
 pub type Pt = (f32, f32);
@@ -16,6 +17,16 @@ pub enum Shape {
     Cubic { p: [Pt; 4], color: Color, width: f32 },
     /// Text centred on (cx, cy). Lines are spaced `size * LINE_HEIGHT`.
     Text { cx: f32, cy: f32, lines: Vec<String>, size: f32, color: Color, bold: bool, italic: bool },
+    /// Wrapped rich text positioned in `rect`, centred on (cx, cy) by default.
+    RichText {
+        rect: Rect,
+        cx: f32,
+        cy: f32,
+        lines: Vec<StyledLine>,
+        size: f32,
+        color: Color,
+        align: TextAlign,
+    },
 }
 
 pub const LINE_HEIGHT: f32 = 1.25;
@@ -80,7 +91,7 @@ pub fn build(sheet: &Sheet, layout: &Layout) -> Scene {
         let r = resolve(t, n);
         let rect = n.rect;
         push_bubble(&mut shapes, rect, &r, n.depth, &theme);
-        push_topic_text(&mut shapes, t, rect, &r);
+        push_topic_text(&mut shapes, t, n, rect, &r);
 
         if n.folded_children > 0 {
             // A small badge with the number of hidden topics, on the outer edge.
@@ -157,27 +168,50 @@ fn push_bubble(shapes: &mut Vec<Shape>, rect: Rect, r: &theme::Resolved, depth: 
     }
 }
 
-fn push_topic_text(shapes: &mut Vec<Shape>, t: &Topic, rect: Rect, r: &theme::Resolved) {
+fn push_topic_text(shapes: &mut Vec<Shape>, t: &Topic, n: &Node, rect: Rect, r: &theme::Resolved) {
     let label_h = if t.labels.is_empty() { 0.0 } else { 18.0 };
-    let has_link = t.has_link();
-    let text_cx = if has_link { rect.cx() - crate::layout::LINK_BADGE_PAD * 0.45 } else { rect.cx() };
-    let lines: Vec<String> =
-        if t.title.is_empty() { vec![String::new()] } else { t.title.split('\n').map(str::to_string).collect() };
-    shapes.push(Shape::Text {
+    let has_badge = crate::layout::topic_fallback_link_badge(t).is_some();
+    let link_w = if has_badge { crate::layout::LINK_BADGE_PAD } else { 0.0 };
+    let text_cx = if has_badge { rect.cx() - crate::layout::LINK_BADGE_PAD * 0.45 } else { rect.cx() };
+    let text_cy = rect.y + (rect.h - label_h) / 2.0;
+    let lines = n.wrapped.clone();
+    let max_line_w = lines.iter().map(|l| l.width).fold(0.0_f32, f32::max);
+    let text_h = lines.len().max(1) as f32 * r.font_size * LINE_HEIGHT;
+    let text_rect = match r.shape {
+        BubbleShape::Rounded | BubbleShape::Rectangle | BubbleShape::Double | BubbleShape::Underline | BubbleShape::TextOnly => {
+            let base_px = match r.shape {
+                BubbleShape::TextOnly => 6.0,
+                _ => {
+                    let d = match n.depth {
+                        0 => 26.0,
+                        1 => 18.0,
+                        _ => 12.0,
+                    };
+                    if r.shape == BubbleShape::Double { d + 4.0 } else { d }
+                }
+            };
+            let avail_w = (rect.w - 2.0 * base_px - link_w).max(max_line_w);
+            Rect::new(text_cx - avail_w / 2.0, text_cy - text_h / 2.0, avail_w, text_h)
+        }
+        BubbleShape::Ellipse | BubbleShape::Diamond | BubbleShape::Hexagon | BubbleShape::Capsule => {
+            Rect::new(text_cx - max_line_w / 2.0, text_cy - text_h / 2.0, max_line_w, text_h)
+        }
+    };
+    shapes.push(Shape::RichText {
+        rect: text_rect,
         cx: text_cx,
-        cy: rect.y + (rect.h - label_h) / 2.0,
+        cy: text_cy,
         lines,
         size: r.font_size,
         color: r.text,
-        bold: r.bold,
-        italic: r.italic,
+        align: r.text_align,
     });
-    if has_link {
-        // Vector ↗ link badge so canvas, SVG, PNG, and PDF all render it crisply.
+    if has_badge {
+        // Vector ↗ link badge only when no clickable bold+underlined span covers the link.
         let b = crate::layout::link_badge_rect(rect, !t.labels.is_empty());
         let bg = Color { r: r.text.r, g: r.text.g, b: r.text.b, a: 36 };
         let ring = Color { r: r.text.r, g: r.text.g, b: r.text.b, a: 120 };
-        shapes.push(Shape::Rect { rect: b, radius: 3.0, fill: bg, stroke: ring, stroke_w: 1.0 });
+        shapes.push(Shape::Rect { rect: b, radius: 4.0, fill: bg, stroke: ring, stroke_w: 1.0 });
         let m = 4.2;
         let (x0, y0, x1, y1) = (b.x + m, b.y + m, b.right() - m, b.bottom() - m);
         shapes.push(Shape::Line { points: vec![(x0, y1), (x1, y0)], color: r.text, width: 1.4 });

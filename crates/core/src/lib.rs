@@ -15,9 +15,10 @@ pub mod export;
 pub mod io;
 pub mod layout;
 pub mod model;
+pub mod richtext;
 pub mod scene;
 pub mod theme;
 pub mod vault;
 
 pub use commands::Editor;
-pub use model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, Topic, TopicId, TopicStyle};
+pub use model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, TextAlign, Topic, TopicId, TopicStyle};

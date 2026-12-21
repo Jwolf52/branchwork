@@ -11,11 +11,11 @@
 //! with full fidelity. Maps with default settings write pure Markdown with no
 //! extra comments.
 
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use serde::{Deserialize, Serialize};
 
 use super::wrap_roots;
-use crate::model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, Topic, TopicStyle};
+use crate::model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, TextAlign, Topic, TopicStyle};
 
 // ---- metadata helpers -------------------------------------------------------
 
@@ -83,6 +83,14 @@ struct CompactStyle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     italic: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    underline: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strikethrough: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text_align: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     line_style: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     line_color: Option<String>,
@@ -103,6 +111,10 @@ impl CompactStyle {
             font_size: s.font_size,
             bold: s.bold,
             italic: s.italic,
+            underline: s.underline,
+            strikethrough: s.strikethrough,
+            text_align: s.text_align.map(|a| align_name(a).to_string()),
+            max_width: s.max_width,
             line_style: s.line_style.map(|e| edge_name(e).to_string()),
             line_color: s.line_color.map(color_str),
             shape: s.shape.map(|sh| shape_name(sh).to_string()),
@@ -117,6 +129,10 @@ impl CompactStyle {
             font_size: self.font_size,
             bold: self.bold,
             italic: self.italic,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+            text_align: self.text_align.as_deref().and_then(parse_align),
+            max_width: self.max_width,
             line_style: self.line_style.as_deref().and_then(parse_edge),
             line_color: self.line_color.as_deref().and_then(Color::from_hex),
             shape: self.shape.as_deref().and_then(parse_shape),
@@ -231,6 +247,23 @@ fn parse_shape(s: &str) -> Option<BubbleShape> {
         "double" => Some(BubbleShape::Double),
         "underline" => Some(BubbleShape::Underline),
         "text_only" | "textonly" => Some(BubbleShape::TextOnly),
+        _ => None,
+    }
+}
+
+fn align_name(a: TextAlign) -> &'static str {
+    match a {
+        TextAlign::Left => "left",
+        TextAlign::Center => "center",
+        TextAlign::Right => "right",
+    }
+}
+
+fn parse_align(s: &str) -> Option<TextAlign> {
+    match s.to_ascii_lowercase().as_str() {
+        "left" => Some(TextAlign::Left),
+        "center" | "centre" => Some(TextAlign::Center),
+        "right" => Some(TextAlign::Right),
         _ => None,
     }
 }
@@ -384,7 +417,7 @@ pub fn wikilink_default_display(inner: &str) -> String {
 }
 
 /// Parses the body inside `[[...]]` into `(display_label, "[[target]]")`.
-fn parse_wikilink_inner(inner: &str) -> Option<ParsedLink> {
+pub(crate) fn parse_wikilink_inner(inner: &str) -> Option<ParsedLink> {
     if inner.is_empty() || inner.contains('\n') || inner.contains("[[") || inner.contains("]]") {
         return None;
     }
@@ -404,7 +437,7 @@ fn parse_wikilink_inner(inner: &str) -> Option<ParsedLink> {
 
 /// If `text[i..]` starts with a wikilink (`[[...]]`) or Markdown link
 /// (`[label](dest)`), returns `(end_byte_index, ParsedLink)`.
-fn scan_link_at(text: &str, i: usize) -> Option<(usize, ParsedLink)> {
+pub(crate) fn scan_link_at(text: &str, i: usize) -> Option<(usize, ParsedLink)> {
     let bytes = text.as_bytes();
     if bytes.get(i) != Some(&b'[') {
         return None;
@@ -490,7 +523,7 @@ pub fn import(src: &str, fallback_title: &str) -> Topic {
     // Active Markdown link destination stack inside notes.
     let mut active_note_links: Vec<String> = Vec::new();
 
-    for ev in Parser::new(src) {
+    for ev in Parser::new_ext(src, Options::ENABLE_STRIKETHROUGH) {
         match ev {
             Event::Start(Tag::Heading { level, .. }) => {
                 let lvl = level as usize;
@@ -591,13 +624,48 @@ pub fn import(src: &str, fallback_title: &str) -> Topic {
                     active_note_links.pop();
                 }
             },
-            Event::Text(t) | Event::Code(t) => match target {
+            Event::Start(Tag::Strong) | Event::End(TagEnd::Strong) => match target {
+                Target::Title(i) => entries[i].title.push_str("**"),
+                Target::Notes(i) => entries[i].notes.push_str("**"),
+                Target::None => {}
+            },
+            Event::Start(Tag::Emphasis) | Event::End(TagEnd::Emphasis) => match target {
+                Target::Title(i) => entries[i].title.push('*'),
+                Target::Notes(i) => entries[i].notes.push('*'),
+                Target::None => {}
+            },
+            Event::Start(Tag::Strikethrough) | Event::End(TagEnd::Strikethrough) => match target {
+                Target::Title(i) => entries[i].title.push_str("~~"),
+                Target::Notes(i) => entries[i].notes.push_str("~~"),
+                Target::None => {}
+            },
+            Event::Code(t) => match target {
+                Target::Title(i) => {
+                    entries[i].title.push('`');
+                    entries[i].title.push_str(&t);
+                    entries[i].title.push('`');
+                }
+                Target::Notes(i) => {
+                    entries[i].notes.push('`');
+                    entries[i].notes.push_str(&t);
+                    entries[i].notes.push('`');
+                }
+                Target::None => {}
+            },
+            Event::Text(t) => match target {
                 Target::Title(i) => entries[i].title.push_str(&t),
                 Target::Notes(i) => entries[i].notes.push_str(&t),
                 Target::None => {}
             },
             Event::InlineHtml(h) | Event::Html(h) => {
-                if let Target::Title(i) = target {
+                let trimmed = h.trim();
+                if trimmed.eq_ignore_ascii_case("<u>") || trimmed.eq_ignore_ascii_case("</u>") {
+                    match target {
+                        Target::Title(i) => entries[i].title.push_str(trimmed),
+                        Target::Notes(i) => entries[i].notes.push_str(trimmed),
+                        Target::None => {}
+                    }
+                } else if let Target::Title(i) = target {
                     if let Some(meta) = parse_topic_meta(&h) {
                         entries[i].meta = Some(meta);
                     }
@@ -700,24 +768,93 @@ fn escape_md_text(s: &str) -> String {
     out
 }
 
-/// One line of Markdown-safe text, preserving intact `[[wikilinks]]` and
-/// `[label](url)` spans so Obsidian and Markdown links survive save/reload.
+/// Preserves intact inline formatting spans (`[[links]]`, `[label](url)`,
+/// `***...***`, `**...**`, `*...*`, `~~...~~`, `==...==`, `` `...` ``,
+/// `<u>...</u>`) while escaping stray Markdown punctuation.
+fn one_line_inline(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut plain_start = 0;
+
+    while i < bytes.len() {
+        // Keep intact wikilinks and Markdown links verbatim.
+        if bytes[i] == b'[' {
+            if let Some((end, _)) = scan_link_at(s, i) {
+                out.push_str(&escape_md_text(&s[plain_start..i]));
+                out.push_str(&s[i..end]);
+                i = end;
+                plain_start = i;
+                continue;
+            }
+        }
+        // Keep exact `<u>...</u>` spans.
+        if s[i..].starts_with("<u>") {
+            if let Some(rel_end) = s[i + 3..].find("</u>") {
+                let inner_end = i + 3 + rel_end;
+                out.push_str(&escape_md_text(&s[plain_start..i]));
+                out.push_str("<u>");
+                one_line_inline(&s[i + 3..inner_end], out);
+                out.push_str("</u>");
+                i = inner_end + 4;
+                plain_start = i;
+                continue;
+            }
+        }
+        // Keep inline code verbatim.
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = s[i + 1..].find('`') {
+                let end = i + 1 + rel_end + 1;
+                out.push_str(&escape_md_text(&s[plain_start..i]));
+                out.push_str(&s[i..end]);
+                i = end;
+                plain_start = i;
+                continue;
+            }
+        }
+        // Keep paired symmetric inline delimiters.
+        let mut matched = false;
+        for delim in ["***", "**", "*", "~~", "=="] {
+            if s[i..].starts_with(delim) {
+                let inner_start = i + delim.len();
+                let valid_open = s[inner_start..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| !c.is_whitespace() && !(delim.starts_with('*') && c == '*'));
+                if valid_open {
+                    if let Some(inner_end) = crate::richtext::find_closing_delim(s, inner_start, delim, true) {
+                        if inner_end > inner_start {
+                            out.push_str(&escape_md_text(&s[plain_start..i]));
+                            out.push_str(delim);
+                            one_line_inline(&s[inner_start..inner_end], out);
+                            out.push_str(delim);
+                            i = inner_end + delim.len();
+                            plain_start = i;
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if matched {
+            continue;
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out.push_str(&escape_md_text(&s[plain_start..]));
+}
+
+/// One line of Markdown-safe text, preserving intact `[[wikilinks]]`,
+/// `[label](url)`, and inline rich-text formatting spans so they survive
+/// save/reload.
 fn one_line(s: &str) -> String {
     let joined = s.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out = String::with_capacity(joined.len());
-    let mut i = 0;
-    let mut plain_start = 0;
-    while i < joined.len() {
-        if let Some((end, _)) = scan_link_at(&joined, i) {
-            out.push_str(&escape_md_text(&joined[plain_start..i]));
-            out.push_str(&joined[i..end]);
-            i = end;
-            plain_start = i;
-            continue;
-        }
-        i += 1;
-    }
-    out.push_str(&escape_md_text(&joined[plain_start..]));
+    one_line_inline(&joined, &mut out);
     out
 }
 
@@ -738,7 +875,7 @@ fn format_title(t: &Topic) -> String {
             format!("[[{inner}|{alias}]]")
         }
     } else {
-        let label = if clean_title.is_empty() { link.to_string() } else { escape_md_text(&clean_title) };
+        let label = if clean_title.is_empty() { link.to_string() } else { one_line(&clean_title) };
         format!("[{label}]({link})")
     }
 }
@@ -1002,5 +1139,40 @@ mod tests {
                 ParsedLink { label: "Site".into(), target: "https://rust-lang.org".into() },
             ]
         );
+    }
+
+    #[test]
+    fn rich_inline_and_new_style_fields_roundtrip() {
+        let mut rich = Topic::new("**Bold**, *italic*, ~~strike~~, `code`, <u>under</u>, ==mark==, and [[Ref]]");
+        rich.style.underline = Some(true);
+        rich.style.strikethrough = Some(true);
+        rich.style.text_align = Some(TextAlign::Left);
+        rich.style.max_width = Some(210.0);
+        rich.notes = Some("Note with **bold**, *em*, ~~del~~, `fn()`, <u>line</u>, and ==hi==.".into());
+
+        let mut plain_angles = Topic::new("Central & <topic> and A * B");
+        plain_angles.style.text_align = Some(TextAlign::Right);
+
+        let root = Topic::new("Root").with_children(vec![rich, plain_angles]);
+        let doc = Document::from_root(root);
+        let md = write_document(&doc);
+
+        assert!(md.contains("**Bold**"), "got:\n{md}");
+        assert!(md.contains("*italic*"), "got:\n{md}");
+        assert!(md.contains("~~strike~~"), "got:\n{md}");
+        assert!(md.contains("`code`"), "got:\n{md}");
+        assert!(md.contains("<u>under</u>"), "got:\n{md}");
+        assert!(md.contains("==mark=="), "got:\n{md}");
+        assert!(md.contains("[[Ref]]"), "got:\n{md}");
+
+        let back = read_document(&md, "Root");
+        let b_rich = &back.sheets[0].root.children[0];
+        assert_eq!(b_rich.title, doc.sheets[0].root.children[0].title);
+        assert_eq!(b_rich.notes, doc.sheets[0].root.children[0].notes);
+        assert_eq!(b_rich.style, doc.sheets[0].root.children[0].style);
+
+        let b_plain = &back.sheets[0].root.children[1];
+        assert_eq!(b_plain.title, "Central & <topic> and A * B");
+        assert_eq!(b_plain.style.text_align, Some(TextAlign::Right));
     }
 }

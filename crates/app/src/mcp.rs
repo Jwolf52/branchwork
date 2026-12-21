@@ -12,10 +12,12 @@
 //!   itself, and passes tool calls to the running app, starting the app first
 //!   if it isn't open.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bw_core::automation::{self, Output};
@@ -24,6 +26,10 @@ use eframe::egui;
 use serde_json::{json, Value};
 
 use crate::App;
+
+const MAX_CONNS: usize = 16;
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const REQUEST_QUEUE_CAP: usize = 64;
 
 const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 /// How long one tool call may wait for the app.
@@ -76,12 +82,40 @@ pub struct Server {
     rx: Receiver<Request>,
     token: String,
     endpoint: Option<PathBuf>,
+    stop: Arc<AtomicBool>,
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn read_bounded_line(reader: &mut impl BufRead, out: &mut String, max_bytes: usize) -> std::io::Result<usize> {
+    out.clear();
+    if out.capacity() > 64 * 1024 {
+        out.shrink_to(64 * 1024);
+    }
+    let mut buf = Vec::new();
+    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(0);
+    }
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "request too large"));
+    }
+    *out = String::from_utf8(buf)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    Ok(n)
 }
 
 impl Server {
     /// Starts listening. Failing to is not fatal: the app works without it.
     pub fn start(ctx: &egui::Context) -> Option<Server> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+        let _ = listener.set_nonblocking(true);
         let port = listener.local_addr().ok()?.port();
         let token = bw_core::model::new_id();
         let endpoint = endpoint_path();
@@ -91,21 +125,42 @@ impl Server {
                 return None;
             }
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(REQUEST_QUEUE_CAP);
+        let stop = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(AtomicUsize::new(0));
         let ctx = ctx.clone();
         let tok = token.clone();
+        let stop_listener = stop.clone();
         std::thread::Builder::new()
             .name("mcp-listener".into())
             .spawn(move || {
-                for stream in listener.incoming().flatten() {
-                    let (tx, ctx, tok) = (tx.clone(), ctx.clone(), tok.clone());
-                    let _ = std::thread::Builder::new()
-                        .name("mcp-conn".into())
-                        .spawn(move || serve_connection(stream, &tok, &tx, &ctx));
+                while !stop_listener.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            if active_conns.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
+                                active_conns.fetch_sub(1, Ordering::Relaxed);
+                                continue;
+                            }
+                            let (tx, ctx, tok) = (tx.clone(), ctx.clone(), tok.clone());
+                            let stop_conn = stop_listener.clone();
+                            let guard = ConnGuard(active_conns.clone());
+                            let _ = std::thread::Builder::new()
+                                .name("mcp-conn".into())
+                                .spawn(move || {
+                                    let _guard = guard;
+                                    serve_connection(stream, &tok, &tx, &ctx, &stop_conn);
+                                });
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        Err(_) => break,
+                    }
                 }
             })
             .ok()?;
-        Some(Server { rx, token, endpoint })
+        Some(Server { rx, token, endpoint, stop })
     }
 
     /// Runs the tool calls that have arrived. Called once per frame.
@@ -118,9 +173,10 @@ impl Server {
         }
     }
 
-    /// Removes the endpoint file, if it is still ours (another window may
-    /// have taken over since).
+    /// Signals listener/connection threads to stop and removes the endpoint file,
+    /// if it is still ours (another window may have taken over since).
     pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
         let Some(p) = &self.endpoint else { return };
         let ours = std::fs::read_to_string(p)
             .ok()
@@ -132,16 +188,24 @@ impl Server {
     }
 }
 
-fn serve_connection(stream: TcpStream, token: &str, tx: &Sender<Request>, ctx: &egui::Context) {
+fn serve_connection(
+    stream: TcpStream,
+    token: &str,
+    tx: &SyncSender<Request>,
+    ctx: &egui::Context,
+    stop: &AtomicBool,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let Ok(write_half) = stream.try_clone() else { return };
-    let Ok(control) = stream.try_clone() else { return };
     let mut out = std::io::BufWriter::new(write_half);
-    let mut lines = BufReader::new(stream).lines();
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
 
     // The first line must carry the token from the endpoint file.
-    let Some(Ok(hello)) = lines.next() else { return };
-    let given = serde_json::from_str::<Value>(&hello).ok();
+    if !matches!(read_bounded_line(&mut reader, &mut line, 16 * 1024), Ok(n) if n > 0) {
+        return;
+    }
+    let given = serde_json::from_str::<Value>(&line).ok();
     if given.as_ref().and_then(|v| v["token"].as_str()) != Some(token) {
         let _ = writeln!(out, "{}", json!({"error": "bad token"}));
         let _ = out.flush();
@@ -149,11 +213,16 @@ fn serve_connection(stream: TcpStream, token: &str, tx: &Sender<Request>, ctx: &
     }
     let _ = writeln!(out, "{}", json!({"ok": true}));
     let _ = out.flush();
-    // Then wait as long as the agent likes between calls.
-    let _ = control.set_read_timeout(None);
 
-    for line in lines {
-        let Ok(line) = line else { return };
+    while !stop.load(Ordering::Relaxed) {
+        match read_bounded_line(&mut reader, &mut line, MAX_REQUEST_BYTES) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                continue;
+            }
+            Err(_) => return,
+        }
         let reply = match serde_json::from_str::<Value>(&line) {
             Ok(v) => {
                 let (rtx, rrx) = mpsc::channel();
@@ -162,12 +231,15 @@ fn serve_connection(stream: TcpStream, token: &str, tx: &Sender<Request>, ctx: &
                     args: v.get("args").cloned().unwrap_or(json!({})),
                     reply: rtx,
                 };
-                if tx.send(req).is_err() {
-                    return;
+                match tx.try_send(req) {
+                    Ok(()) => {
+                        ctx.request_repaint();
+                        rrx.recv_timeout(CALL_TIMEOUT)
+                            .unwrap_or_else(|_| json!({"error": "Branchwork did not answer in time"}))
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => json!({"error": "Branchwork is busy; try again"}),
+                    Err(mpsc::TrySendError::Disconnected(_)) => return,
                 }
-                ctx.request_repaint();
-                rrx.recv_timeout(CALL_TIMEOUT)
-                    .unwrap_or_else(|_| json!({"error": "Branchwork did not answer in time"}))
             }
             Err(e) => json!({"error": format!("bad request: {e}")}),
         };
@@ -185,8 +257,8 @@ fn run_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Val
         // Commit a title being typed so the agent's edit doesn't fight it.
         app.end_edit(ctx, true);
     }
-    let rev = app.ed.revision;
-    let res = match automation::call(&mut app.ed, tool, args) {
+    let rev = app.tab().ed.revision;
+    let res = match automation::call(&mut app.tab_mut().ed, tool, args) {
         Some(r) => r.map(|o| match o {
             Output::Json(v) if tool == "get_document" => Output::Json(add_app_state(app, v)),
             o => o,
@@ -194,7 +266,7 @@ fn run_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Val
         None => app_tool(app, ctx, tool, args).map(Output::Json),
     };
     app.fix_selection();
-    if app.ed.revision != rev {
+    if app.tab().ed.revision != rev {
         ctx.request_repaint();
     }
     match res {
@@ -205,13 +277,14 @@ fn run_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Val
 }
 
 fn add_app_state(app: &App, mut v: Value) -> Value {
+    let tab = app.tab();
     let sel: Vec<Value> = app
         .selection()
         .iter()
-        .filter_map(|id| app.ed.topic(id).map(|t| json!({"id": t.id, "title": t.title})))
+        .filter_map(|id| tab.ed.topic(id).map(|t| json!({"id": t.id, "title": t.title})))
         .collect();
     v["selection"] = json!(sel);
-    v["file"] = json!(app.path.as_ref().map(|p| p.display().to_string()));
+    v["file"] = json!(tab.path.as_ref().map(|p| p.display().to_string()));
     v["unsaved_changes"] = json!(app.dirty());
     v
 }
@@ -284,31 +357,36 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
                 .iter()
                 .map(|v| v.as_str().map(str::to_string).ok_or("ids must be strings"))
                 .collect::<Result<_, _>>()?;
-            if let Some(bad) = ids.iter().find(|id| app.ed.topic(id).is_none()) {
+            if let Some(bad) = ids.iter().find(|id| app.tab().ed.topic(id).is_none()) {
                 return Err(format!("no topic with id {bad:?} on the sheet shown"));
             }
             if ids.is_empty() {
-                app.select(app.ed.root().id.clone());
+                let root = app.tab().ed.root().id.clone();
+                app.select(root);
             } else {
                 app.select_many(ids, false);
-                app.reveal_map = true;
-                app.reveal_outline = true;
+                let tab = app.tab_mut();
+                tab.reveal_map = true;
+                tab.reveal_outline = true;
             }
             Ok(json!({"selected": app.selection().len()}))
         }
         "save" => {
             let path = match args.get("path").filter(|v| !v.is_null()) {
                 Some(_) => abs_path(args)?,
-                None => app.path.clone().ok_or(
+                None => app.tab().path.clone().ok_or(
                     "this map has no file yet (or was imported): give a path ending in .md or .xmind",
                 )?,
             };
             if !matches!(Format::from_path(&path), Some(Format::Markdown | Format::XMind)) {
                 return Err("save writes .md or .xmind; use export for other formats".into());
             }
-            io::save_path(&path, &app.ed.doc, app.ed.active)?;
-            app.saved_rev = app.ed.revision;
-            app.path = Some(path.clone());
+            {
+                let tab = app.tab_mut();
+                io::save_path(&path, &tab.ed.doc, tab.ed.active)?;
+                tab.saved_rev = tab.ed.revision;
+                tab.path = Some(path.clone());
+            }
             app.set_status(ctx, format!("Saved {} (by agent)", path.display()));
             Ok(json!({"saved": path.display().to_string()}))
         }
@@ -316,16 +394,17 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
             let path = abs_path(args)?;
             let fmt = Format::from_path(&path)
                 .ok_or("unknown file type; use .png .svg .pdf .md .opml .mm .txt or .xmind")?;
+            let tab = app.tab();
             let sheet = match args.get("sheet").and_then(Value::as_u64) {
-                Some(i) if (i as usize) < app.ed.doc.sheets.len() => i as usize,
+                Some(i) if (i as usize) < tab.ed.doc.sheets.len() => i as usize,
                 Some(i) => return Err(format!("there is no sheet {i}")),
-                None => app.ed.active,
+                None => tab.ed.active,
             };
             if fmt == Format::Markdown && args.get("sheet").is_some() {
-                let single = bw_core::model::Document { sheets: vec![app.ed.doc.sheets[sheet].clone()] };
+                let single = bw_core::model::Document { sheets: vec![tab.ed.doc.sheets[sheet].clone()] };
                 io::save_path(&path, &single, 0)?;
             } else {
-                io::save_path(&path, &app.ed.doc, sheet)?;
+                io::save_path(&path, &tab.ed.doc, sheet)?;
             }
             app.set_status(ctx, format!("Exported {} (by agent)", path.display()));
             Ok(json!({"exported": path.display().to_string()}))
@@ -336,7 +415,7 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
             // Check first, so a bad file is reported to the agent, not in a dialog.
             io::open_path(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
             app.open_file(path);
-            let v = automation::call(&mut app.ed, "get_document", &json!({}));
+            let v = automation::call(&mut app.tab_mut().ed, "get_document", &json!({}));
             match v {
                 Some(Ok(Output::Json(v))) => Ok(add_app_state(app, v)),
                 _ => Ok(json!({})),
@@ -345,7 +424,8 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
         "new_map" => {
             check_discard(app, args)?;
             app.new_doc();
-            Ok(json!({"central_topic": {"id": app.ed.root().id, "title": app.ed.root().title}}))
+            let root = app.tab().ed.root();
+            Ok(json!({"central_topic": {"id": root.id, "title": root.title}}))
         }
         _ => Err(format!("unknown tool {tool:?}")),
     }

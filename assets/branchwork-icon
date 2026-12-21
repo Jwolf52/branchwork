@@ -1,0 +1,11 @@
+#!/bin/bash
+# Omarchy theme-set hook for Branchwork: re-renders the Clean Fork launcher/dock
+# icon with the active Omarchy colors.toml palette.
+# Install with: omarchy hook install theme-set assets/branchwork-icon
+
+set -u
+
+BIN="/home/jf52/Documents/branchwork/target/release/branchwork"
+if [[ -x $BIN ]]; then
+  "$BIN" sync-icon >/dev/null 2>&1 || true
+fi

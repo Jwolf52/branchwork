@@ -70,3 +70,39 @@ fn save_and_open_every_format() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rich_text_and_wikilink_export_to_svg_png_pdf() {
+    let mut t1 = Topic::new("See [[Spec|Design Spec]] with **bold**, *italic*, `code`, <u>u</u>, ~~del~~, and ==hi==");
+    t1.style.text_align = Some(bw_core::model::TextAlign::Left);
+    t1.style.max_width = Some(220.0);
+
+    let mut t2 = Topic::new("Whole Link");
+    t2.link = Some("[[Whole Link]]".into());
+
+    let root = Topic::new("Rich Map").with_children(vec![t1, t2]);
+    let s = Sheet::new("Rich", root);
+
+    let svg_str = svg::export_svg(&s);
+    bw_core::io::parse_xml(&svg_str).expect("rich SVG parses as XML");
+    assert!(svg_str.contains(r#"font-weight="bold""#));
+    assert!(svg_str.contains(r#"font-style="italic""#));
+    assert!(svg_str.contains(r#"font-family="monospace""#));
+    assert!(svg_str.contains(r#"text-decoration="underline""#));
+    assert!(svg_str.contains(r#"text-decoration="line-through""#));
+    assert!(svg_str.contains("Design Spec"));
+    assert!(svg_str.contains("Whole Link"));
+    // Multiple <text> lines emitted for wrapped topic.
+    assert!(svg_str.matches("<text ").count() >= 4, "expected wrapped lines in SVG:\n{svg_str}");
+
+    let png_bytes = png::export_png(&s, 1.0).expect("rich SVG renders to PNG");
+    assert_eq!(&png_bytes[1..4], b"PNG");
+
+    let pdf_bytes = pdf::export_pdf(&s);
+    let pdf_text = String::from_utf8_lossy(&pdf_bytes);
+    assert!(pdf_text.contains("/BaseFont /Courier"));
+    assert!(pdf_text.contains("/F5 "));
+    assert!(pdf_text.contains("Design Spec"));
+    let start: usize = pdf_text.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
+    assert!(pdf_bytes[start..].starts_with(b"xref"));
+}

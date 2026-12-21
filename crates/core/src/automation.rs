@@ -10,7 +10,7 @@
 use serde_json::{json, Map, Value};
 
 use crate::commands::Editor;
-use crate::model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, Topic, TopicId, TopicStyle};
+use crate::model::{BubbleShape, Color, Document, EdgeStyle, LayoutKind, Sheet, TextAlign, Topic, TopicId, TopicStyle};
 use crate::theme::{self, THEME_NAMES};
 
 /// What a tool returns.
@@ -46,6 +46,9 @@ const SHAPES: [(BubbleShape, &str); 9] = [
 
 const EDGES: [(EdgeStyle, &str); 3] =
     [(EdgeStyle::Curved, "curved"), (EdgeStyle::Straight, "straight"), (EdgeStyle::Elbow, "elbow")];
+
+const ALIGNS: [(TextAlign, &str); 3] =
+    [(TextAlign::Left, "left"), (TextAlign::Center, "center"), (TextAlign::Right, "right")];
 
 fn name_of<T: PartialEq + Copy>(table: &[(T, &'static str)], v: T) -> &'static str {
     table.iter().find(|(k, _)| *k == v).map(|(_, n)| *n).unwrap_or("?")
@@ -94,6 +97,10 @@ pub fn tools() -> Vec<Value> {
             "font_size": {"type": ["number", "null"], "minimum": 6, "maximum": 96},
             "bold": {"type": ["boolean", "null"]},
             "italic": {"type": ["boolean", "null"]},
+            "underline": {"type": ["boolean", "null"]},
+            "strikethrough": {"type": ["boolean", "null"]},
+            "text_align": {"type": ["string", "null"], "enum": nullable(names(&ALIGNS))},
+            "max_width": {"type": ["number", "null"], "minimum": 40, "maximum": 2000, "description": "Per-topic wrap width in map units"},
             "shape": {"type": ["string", "null"], "enum": nullable(names(&SHAPES))},
             "line_style": {"type": ["string", "null"], "enum": nullable(names(&EDGES)), "description": "Style of the lines from this topic to its children"},
             "line_color": {"type": ["string", "null"], "description": "Colour of this topic's branch: the line into it and every line below it. Set it on the central topic to recolour the whole map."}
@@ -353,6 +360,18 @@ fn style_json(s: &TopicStyle) -> Value {
     if let Some(v) = s.italic {
         put("italic", json!(v));
     }
+    if let Some(v) = s.underline {
+        put("underline", json!(v));
+    }
+    if let Some(v) = s.strikethrough {
+        put("strikethrough", json!(v));
+    }
+    if let Some(v) = s.text_align {
+        put("text_align", json!(name_of(&ALIGNS, v)));
+    }
+    if let Some(v) = s.max_width {
+        put("max_width", json!(v));
+    }
     if let Some(v) = s.shape {
         put("shape", json!(name_of(&SHAPES, v)));
     }
@@ -461,6 +480,31 @@ fn apply_style(s: &mut TopicStyle, patch: &Value) -> Result<(), String> {
             "italic" => {
                 s.italic = if null { None } else { Some(v.as_bool().ok_or("italic must be true or false")?) }
             }
+            "underline" => {
+                s.underline = if null { None } else { Some(v.as_bool().ok_or("underline must be true or false")?) }
+            }
+            "strikethrough" => {
+                s.strikethrough =
+                    if null { None } else { Some(v.as_bool().ok_or("strikethrough must be true or false")?) }
+            }
+            "text_align" => {
+                s.text_align = if null {
+                    None
+                } else {
+                    Some(parse_name(&ALIGNS, "text_align", v.as_str().ok_or("text_align must be a string")?)?)
+                }
+            }
+            "max_width" => {
+                s.max_width = if null {
+                    None
+                } else {
+                    let n = v.as_f64().ok_or("max_width must be a number")?;
+                    if !(40.0..=2000.0).contains(&n) {
+                        return Err("max_width must be between 40 and 2000".into());
+                    }
+                    Some(n as f32)
+                }
+            }
             "shape" => {
                 s.shape = if null {
                     None
@@ -477,7 +521,7 @@ fn apply_style(s: &mut TopicStyle, patch: &Value) -> Result<(), String> {
             }
             other => {
                 return Err(format!(
-                    "unknown style field {other:?}; use fill, border, text_color, font_size, bold, italic, shape, line_style or line_color"
+                    "unknown style field {other:?}; use fill, border, text_color, font_size, bold, italic, underline, strikethrough, text_align, max_width, shape, line_style or line_color"
                 ))
             }
         }
@@ -1076,5 +1120,45 @@ mod tests {
         assert_eq!(ed.topic(&id).unwrap().link, None);
         json_of(call(&mut ed, "update_sheet", &json!({"theme": "omarchy"})));
         assert_eq!(ed.sheet().theme, "Omarchy");
+    }
+
+    #[test]
+    fn extended_style_fields_through_automation() {
+        let mut ed = Editor::default();
+        let id = ed.root().children[0].id.clone();
+        json_of(call(
+            &mut ed,
+            "update_topics",
+            &json!({"updates": [{"id": id, "style": {
+                "underline": true,
+                "strikethrough": true,
+                "text_align": "left",
+                "max_width": 200.0
+            }}]}),
+        ));
+        let t = ed.topic(&id).unwrap();
+        assert_eq!(t.style.underline, Some(true));
+        assert_eq!(t.style.strikethrough, Some(true));
+        assert_eq!(t.style.text_align, Some(TextAlign::Left));
+        assert_eq!(t.style.max_width, Some(200.0));
+
+        let map = json_of(call(&mut ed, "get_map", &json!({})));
+        let s = &map["topic"]["children"][0]["style"];
+        assert_eq!(s["underline"], json!(true));
+        assert_eq!(s["strikethrough"], json!(true));
+        assert_eq!(s["text_align"], json!("left"));
+        assert_eq!(s["max_width"], json!(200.0));
+
+        json_of(call(
+            &mut ed,
+            "update_topics",
+            &json!({"updates": [{"id": id, "style": {
+                "underline": null,
+                "strikethrough": null,
+                "text_align": null,
+                "max_width": null
+            }}]}),
+        ));
+        assert!(ed.topic(&id).unwrap().style.is_empty());
     }
 }

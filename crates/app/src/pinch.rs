@@ -34,8 +34,7 @@ impl Pinch {
 mod imp {
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
 
     use eframe::egui;
@@ -48,7 +47,7 @@ mod imp {
     };
 
     pub struct Pinch {
-        rx: Receiver<f32>,
+        pending_zoom: Arc<Mutex<f32>>,
         stop: Arc<AtomicBool>,
         thread: Option<JoinHandle<()>>,
     }
@@ -58,7 +57,7 @@ mod imp {
         pointer: Option<wl_pointer::WlPointer>,
         pinch: Option<pinch::ZwpPointerGesturePinchV1>,
         last_scale: f64,
-        tx: Sender<f32>,
+        pending_zoom: Arc<Mutex<f32>>,
         ctx: egui::Context,
     }
 
@@ -77,9 +76,15 @@ mod imp {
             let gestures: gestures::ZwpPointerGesturesV1 = globals.bind(&qh, 1..=3, ()).ok()?;
             let _seat: wl_seat::WlSeat = globals.bind(&qh, 1..=7, ()).ok()?;
 
-            let (tx, rx) = mpsc::channel();
-            let mut state =
-                State { gestures, pointer: None, pinch: None, last_scale: 1.0, tx, ctx: cc.egui_ctx.clone() };
+            let pending_zoom = Arc::new(Mutex::new(1.0_f32));
+            let mut state = State {
+                gestures,
+                pointer: None,
+                pinch: None,
+                last_scale: 1.0,
+                pending_zoom: pending_zoom.clone(),
+                ctx: cc.egui_ctx.clone(),
+            };
             // Receive the seat's capabilities (and so create our pointer) now.
             queue.roundtrip(&mut state).ok()?;
 
@@ -89,13 +94,17 @@ mod imp {
                 .name("bw-pinch".into())
                 .spawn(move || run(conn, queue, state, stop2))
                 .ok()?;
-            Some(Pinch { rx, stop, thread: Some(thread) })
+            Some(Pinch { pending_zoom, stop, thread: Some(thread) })
         }
 
-        /// Adds a zoom event for every pinch step since the last frame.
+        /// Adds a coalesced zoom event for all pinch steps since the last frame.
         pub fn drain_into(&self, events: &mut Vec<egui::Event>) {
-            let factor: f32 = self.rx.try_iter().product();
-            if factor != 1.0 {
+            let factor = self
+                .pending_zoom
+                .lock()
+                .map(|mut g| std::mem::replace(&mut *g, 1.0))
+                .unwrap_or(1.0);
+            if factor.is_finite() && (factor - 1.0).abs() > f32::EPSILON {
                 events.push(egui::Event::Zoom(factor));
             }
         }
@@ -127,6 +136,12 @@ mod imp {
             let mut fd = libc::pollfd { fd: guard.connection_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
             // SAFETY: one valid pollfd, borrowed for the duration of the call.
             let n = unsafe { libc::poll(&mut fd, 1, 100) };
+            if n < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
             if n > 0 && fd.revents & libc::POLLIN != 0 {
                 if guard.read().is_err() {
                     return;
@@ -182,7 +197,10 @@ mod imp {
                     // `scale` is relative to the start of the gesture.
                     let step = (scale / state.last_scale) as f32;
                     state.last_scale = scale;
-                    if (step - 1.0).abs() > f32::EPSILON && state.tx.send(step).is_ok() {
+                    if step.is_finite() && (step - 1.0).abs() > f32::EPSILON {
+                        if let Ok(mut pending) = state.pending_zoom.lock() {
+                            *pending = (*pending * step).clamp(0.1, 10.0);
+                        }
                         state.ctx.request_repaint();
                     }
                 }

@@ -5,7 +5,7 @@
 
 set -u
 
-BIN="/home/jf52/Documents/branchwork/target/release/branchwork"
-if [[ -x $BIN ]]; then
+BIN="${BRANCHWORK_BIN:-$(command -v branchwork || true)}"
+if [[ -n $BIN && -x $BIN ]]; then
   "$BIN" sync-icon >/dev/null 2>&1 || true
 fi

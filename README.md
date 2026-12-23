@@ -182,4 +182,4 @@ assets/       app icon sources and generated icon files
 
 ## License
 
-[MIT](Cargo.toml)
+[MIT](LICENSE)

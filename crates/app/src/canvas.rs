@@ -34,6 +34,7 @@ pub fn quantize_font_size(px: f32) -> f32 {
 fn cached_layout_scene(app: &mut App, ctx: &egui::Context) -> (Arc<Layout>, Arc<Scene>) {
     let key = RenderCacheKey {
         rev: app.tab().ed.revision,
+        view_rev: app.tab().ed.view_revision,
         active_sheet: app.tab().ed.active,
         theme_gen: app.theme_gen,
         ppp_bits: ctx.pixels_per_point().to_bits(),
@@ -284,7 +285,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let painter = ui.painter_at(canvas);
 
     let mut did_edit = false;
-    let prev_rev = app.tab().ed.revision;
+    let prev_rev = app.tab().ed.render_revision();
     let prev_sheet = app.tab().ed.active;
 
     if resp.clicked() || resp.secondary_clicked() || resp.double_clicked() {
@@ -300,7 +301,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if let Some(id) = fold {
             if resp.clicked() {
                 app.end_edit(&ctx, true);
-                app.tab_mut().ed.toggle_collapsed(&id);
+                app.toggle_collapsed(&id);
                 did_edit = true;
                 // Don't leave the selection on topics that just got hidden.
                 let hidden = |s: &TopicId| *s != id && app.tab().ed.topic(&id).is_some_and(|t| t.collapsed && t.contains(s));
@@ -382,12 +383,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ctx.set_cursor_icon(CursorIcon::Grabbing);
     }
 
-    // Drop target: a topic under the pointer that isn't selected or inside
-    // the dragged topic.
+    // Drop target: reorder within the same branch (between siblings or on a
+    // sibling's leading/trailing edge), or reparent onto another bubble.
     let drop_target = app.topic_drag.as_ref().and_then(|d| {
-        let target = hit_at(d.pos)?;
-        let dragged = app.tab().ed.topic(&d.id)?;
-        (!dragged.contains(&target) && !app.is_selected(&target)).then_some(target)
+        canvas_drop_target(app, &layout, &view, d, hit_at(d.pos))
     });
 
     // Selection box.
@@ -414,18 +413,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if resp.drag_stopped() {
         app.pan_drag = false;
         if let Some(d) = app.topic_drag.take() {
-            if let Some(target) = &drop_target {
-                if app.tab().multi.is_empty() {
-                    let n = app.tab().ed.topic(target).map(|t| t.children.len()).unwrap_or(0);
-                    if app.tab_mut().ed.move_topic(&d.id, target, n) {
-                        app.set_status(&ctx, "Moved topic");
+            if let Some(drop) = drop_target.as_ref() {
+                let action = match drop {
+                    CanvasDrop::Reorder { parent, index, .. } => {
+                        crate::DropAction::Reorder { parent: parent.clone(), index: *index }
                     }
-                } else {
-                    let sel = app.selection();
-                    let moved = app.tab_mut().ed.move_many(&sel, target);
-                    if moved > 0 {
-                        app.set_status(&ctx, format!("Moved {moved} topics"));
-                    }
+                    CanvasDrop::Reparent { target } => crate::DropAction::Reparent { target: target.clone() },
+                };
+                if app.apply_topic_drop(&ctx, &d.id, action) {
+                    did_edit = true;
                 }
             }
         }
@@ -455,7 +451,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     resp.context_menu(|ui| topic_menu(app, ui));
 
     // Refresh cached layout/scene once if input modified the document or switched sheets.
-    if did_edit || app.tab().ed.revision != prev_rev || app.tab().ed.active != prev_sheet {
+    if did_edit || app.tab().ed.render_revision() != prev_rev || app.tab().ed.active != prev_sheet {
         let pair = cached_layout_scene(app, &ctx);
         layout = pair.0;
         sc = pair.1;
@@ -720,9 +716,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if let Some(d) = &app.topic_drag {
-        if let Some(n) = drop_target.as_ref().and_then(|t| layout.node(t)) {
-            let r = view.rect(&n.rect).expand(6.0);
-            painter.rect_stroke(r, sel_rounding, Stroke::new(3.0_f32, c32(app.omarchy.green)));
+        match &drop_target {
+            Some(CanvasDrop::Reparent { target }) => {
+                if let Some(n) = layout.node(target) {
+                    let r = view.rect(&n.rect).expand(6.0);
+                    painter.rect_stroke(r, sel_rounding, Stroke::new(3.0_f32, c32(app.omarchy.green)));
+                }
+            }
+            Some(CanvasDrop::Reorder { line, .. }) => {
+                let stroke = Stroke::new(3.0_f32, accent);
+                painter.line_segment(*line, stroke);
+                painter.circle_filled(line[0], 4.0, accent);
+                painter.circle_filled(line[1], 4.0, accent);
+            }
+            None => {}
         }
         if let (Some(n), Some(t)) = (layout.node(&d.id), app.tab().ed.topic(&d.id)) {
             let size = view.rect(&n.rect).size();
@@ -788,6 +795,165 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             _ => app.end_edit(&ctx, true),
         }
     }
+}
+
+enum CanvasDrop {
+    /// Insert before `index` in `parent`'s children, showing an indicator line.
+    Reorder { parent: TopicId, index: usize, line: [Pos2; 2] },
+    /// Nest as a child of `target`.
+    Reparent { target: TopicId },
+}
+
+fn siblings_horizontal(kind: LayoutKind, depth: usize) -> bool {
+    matches!((kind, depth), (LayoutKind::Tree, _) | (LayoutKind::TimelineAcross, 1))
+}
+
+fn edge_line(rect: Rect, horizontal: bool, before: bool) -> [Pos2; 2] {
+    let pad = 4.0_f32;
+    if horizontal {
+        let x = if before { rect.left() - pad } else { rect.right() + pad };
+        [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())]
+    } else {
+        let y = if before { rect.top() - pad } else { rect.bottom() + pad };
+        [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)]
+    }
+}
+
+/// Resolves a canvas bubble drag to either a same-branch reorder insertion
+/// slot or a reparent target.
+fn canvas_drop_target(
+    app: &App,
+    layout: &Layout,
+    view: &View,
+    drag: &TopicDrag,
+    hit: Option<TopicId>,
+) -> Option<CanvasDrop> {
+    let root = app.tab().ed.root();
+    let kind = app.tab().ed.sheet().layout;
+    let (drag_parent, _) = root.parent_of(&drag.id)?;
+    let dragged_topic = app.tab().ed.topic(&drag.id)?;
+
+    // 1. Pointer is directly over another bubble.
+    if let Some(target_id) = hit {
+        if dragged_topic.contains(&target_id) || app.is_selected(&target_id) {
+            return None;
+        }
+        if let (Some((t_parent, t_idx)), Some(tn)) = (root.parent_of(&target_id), layout.node(&target_id)) {
+            if t_parent == drag_parent {
+                let r = view.rect(&tn.rect);
+                let horizontal = siblings_horizontal(kind, tn.depth);
+                let reversed = kind == LayoutKind::TimelineAcross && tn.depth == 2 && tn.side == Side::Up;
+                let frac = if horizontal {
+                    ((drag.pos.x - r.left()) / r.width().max(1.0)).clamp(0.0, 1.0)
+                } else {
+                    ((drag.pos.y - r.top()) / r.height().max(1.0)).clamp(0.0, 1.0)
+                };
+                if frac < 0.30 {
+                    let index = if reversed { t_idx + 1 } else { t_idx };
+                    if app.reorder_is_noop(&drag.id, &drag_parent, index) {
+                        return None;
+                    }
+                    return Some(CanvasDrop::Reorder {
+                        parent: drag_parent,
+                        index,
+                        line: edge_line(r, horizontal, true),
+                    });
+                } else if frac > 0.70 {
+                    let index = if reversed { t_idx } else { t_idx + 1 };
+                    if app.reorder_is_noop(&drag.id, &drag_parent, index) {
+                        return None;
+                    }
+                    return Some(CanvasDrop::Reorder {
+                        parent: drag_parent,
+                        index,
+                        line: edge_line(r, horizontal, false),
+                    });
+                }
+            }
+        }
+        return Some(CanvasDrop::Reparent { target: target_id });
+    }
+
+    // 2. Pointer is in the gap between or just past siblings in the same branch.
+    let parent_topic = root.find(&drag_parent)?;
+    let drag_node = layout.node(&drag.id)?;
+    let horizontal = siblings_horizontal(kind, drag_node.depth);
+    let reversed = kind == LayoutKind::TimelineAcross && drag_node.depth == 2 && drag_node.side == Side::Up;
+    let z = view.zoom;
+    let cross_pad = 64.0 * z.max(0.5);
+    let end_pad = 48.0 * z.max(0.5);
+
+    // Collect visible siblings; for MindMap depth 1, group by left/right side.
+    let mut group: Vec<(usize, Rect)> = parent_topic
+        .children
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let n = layout.node(&c.id)?;
+            Some((i, view.rect(&n.rect), n.side))
+        })
+        .filter(|(_, _, side)| {
+            if kind == LayoutKind::MindMap && drag_node.depth == 1 {
+                let want_right = drag.pos.x >= view.center.x + view.offset.x;
+                if want_right { *side == Side::Right } else { *side == Side::Left }
+            } else {
+                true
+            }
+        })
+        .map(|(i, r, _)| (i, r))
+        .collect();
+
+    if group.is_empty() {
+        return None;
+    }
+
+    type RectEdge = fn(&Rect) -> f32;
+    let (main_start, main_end, cross_start, cross_end): (RectEdge, RectEdge, RectEdge, RectEdge) = if horizontal {
+        (Rect::left, Rect::right, Rect::top, Rect::bottom)
+    } else {
+        (Rect::top, Rect::bottom, Rect::left, Rect::right)
+    };
+    let (drag_main, drag_cross) = if horizontal { (drag.pos.x, drag.pos.y) } else { (drag.pos.y, drag.pos.x) };
+
+    group.sort_by(|a, b| {
+        ((main_start(&a.1) + main_end(&a.1)) * 0.5).total_cmp(&((main_start(&b.1) + main_end(&b.1)) * 0.5))
+    });
+    let (cross_min, cross_max) = group.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), (_, r)| {
+        (lo.min(cross_start(r)), hi.max(cross_end(r)))
+    });
+    if drag_cross < cross_min - cross_pad || drag_cross > cross_max + cross_pad {
+        return None;
+    }
+    let first = group.first()?;
+    let last = group.last()?;
+    if drag_main < main_start(&first.1) - end_pad || drag_main > main_end(&last.1) + end_pad {
+        return None;
+    }
+    let first_center = (main_start(&first.1) + main_end(&first.1)) * 0.5;
+    let last_center = (main_start(&last.1) + main_end(&last.1)) * 0.5;
+    let (index, line_main) = if drag_main < first_center {
+        let idx = if reversed { first.0 + 1 } else { first.0 };
+        (idx, main_start(&first.1) - 6.0)
+    } else if drag_main > last_center {
+        let idx = if reversed { last.0 } else { last.0 + 1 };
+        (idx, main_end(&last.1) + 6.0)
+    } else {
+        let pos = group
+            .windows(2)
+            .position(|w| drag_main <= (main_start(&w[1].1) + main_end(&w[1].1)) * 0.5)?;
+        let mid = (main_end(&group[pos].1) + main_start(&group[pos + 1].1)) * 0.5;
+        let idx = if reversed { group[pos + 1].0 + 1 } else { group[pos + 1].0 };
+        (idx, mid)
+    };
+    if app.reorder_is_noop(&drag.id, &drag_parent, index) {
+        return None;
+    }
+    let line = if horizontal {
+        [Pos2::new(line_main, cross_min), Pos2::new(line_main, cross_max)]
+    } else {
+        [Pos2::new(cross_min, line_main), Pos2::new(cross_max, line_main)]
+    };
+    Some(CanvasDrop::Reorder { parent: drag_parent, index, line })
 }
 
 fn fold_radius(zoom: f32) -> f32 {

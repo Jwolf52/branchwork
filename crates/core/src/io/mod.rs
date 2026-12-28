@@ -51,13 +51,20 @@ impl Format {
 /// Extensions for the open dialog.
 pub const OPEN_EXTENSIONS: &[&str] = &["md", "markdown", "xmind", "opml", "mm", "txt", "bwmap"];
 
+/// Opens a map file with all branches expanded (the default).
 pub fn open_path(path: &Path) -> Result<Document, String> {
+    open_path_with_options(path, false)
+}
+
+/// Opens a map file. When `preserve_fold_state` is `false`, all branches are
+/// expanded on load; when `true`, saved collapsed states are kept.
+pub fn open_path_with_options(path: &Path, preserve_fold_state: bool) -> Result<Document, String> {
     let fmt = Format::from_path(path).ok_or("Unknown file type")?;
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let text = || String::from_utf8_lossy(&bytes).trim_start_matches('\u{feff}').to_string();
     let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Imported");
     let single = |root: Topic| Document { sheets: vec![Sheet::new(title, root)] };
-    match fmt {
+    let mut doc = match fmt {
         Format::Native => native::from_json(&text()),
         Format::XMind => xmind::read(&bytes),
         Format::Markdown => Ok(markdown::read_document(&text(), title)),
@@ -65,12 +72,40 @@ pub fn open_path(path: &Path) -> Result<Document, String> {
         Format::FreeMind => freemind::import(&text()).map(single),
         Format::Text => Ok(single(text::import(&text(), title))),
         Format::Svg | Format::Png | Format::Pdf => Err("This is an export-only format".into()),
+    }?;
+    if !preserve_fold_state {
+        doc.expand_all();
     }
+    Ok(doc)
+}
+
+/// Writes the active sheet (or whole document for multi-sheet formats) without
+/// persisting collapsed branch state in document formats (the default).
+pub fn save_path(path: &Path, doc: &Document, active: usize) -> Result<(), String> {
+    save_path_with_options(path, doc, active, false)
 }
 
 /// Writes the active sheet (or whole document for multi-sheet formats).
-pub fn save_path(path: &Path, doc: &Document, active: usize) -> Result<(), String> {
+/// When `save_fold_state` is `false`, document formats are written with all
+/// branches expanded; visual exports (`.svg`, `.png`, `.pdf`) still render the
+/// current view.
+pub fn save_path_with_options(
+    path: &Path,
+    doc: &Document,
+    active: usize,
+    save_fold_state: bool,
+) -> Result<(), String> {
     let fmt = Format::from_path(path).ok_or("Unknown file type")?;
+    let expanded;
+    let doc = if !save_fold_state
+        && !matches!(fmt, Format::Svg | Format::Png | Format::Pdf)
+        && doc.any_collapsed()
+    {
+        expanded = doc.expanded_clone();
+        &expanded
+    } else {
+        doc
+    };
     let sheet = &doc.sheets[active];
     let bytes: Vec<u8> = match fmt {
         Format::Native => native::to_json(doc).into_bytes(),

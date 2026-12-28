@@ -1,7 +1,7 @@
 //! Smoke tests for image export and saving through file paths.
 
 use bw_core::export::{pdf, png, svg};
-use bw_core::io::{open_path, save_path};
+use bw_core::io::{open_path, open_path_with_options, save_path, save_path_with_options};
 use bw_core::model::{Document, LayoutKind, Sheet, Topic};
 
 fn sheet(layout: LayoutKind) -> Sheet {
@@ -105,4 +105,43 @@ fn rich_text_and_wikilink_export_to_svg_png_pdf() {
     assert!(pdf_text.contains("Design Spec"));
     let start: usize = pdf_text.rsplit("startxref\n").next().unwrap().lines().next().unwrap().parse().unwrap();
     assert!(pdf_bytes[start..].starts_with(b"xref"));
+}
+
+#[test]
+fn fold_state_is_not_saved_or_loaded_by_default_but_works_when_enabled() {
+    let dir = std::env::temp_dir().join(format!("bw-fold-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut branch = Topic::new("Branch").with_children(vec![Topic::new("Child")]);
+    branch.collapsed = true;
+    let doc = Document::from_root(Topic::new("Root").with_children(vec![branch]));
+
+    // Default save strips collapsed state (no metadata comments in Markdown).
+    let md_default = dir.join("default.md");
+    save_path(&md_default, &doc, 0).unwrap();
+    let md_text = std::fs::read_to_string(&md_default).unwrap();
+    assert!(!md_text.contains("collapsed"), "default save must not write collapsed:\n{md_text}");
+    assert!(!md_text.contains("<!--"), "default save should remain plain Markdown:\n{md_text}");
+
+    // Opt-in save preserves collapsed state across formats.
+    for ext in ["md", "xmind", "bwmap", "mm"] {
+        let p = dir.join(format!("saved.{ext}"));
+        save_path_with_options(&p, &doc, 0, true).unwrap();
+
+        // Default open always expands everything.
+        let opened_default = open_path(&p).unwrap();
+        assert!(
+            !opened_default.sheets[0].root.any_collapsed(),
+            "{ext}: default open must expand all branches"
+        );
+
+        // Opt-in open restores collapsed state.
+        let opened_opt_in = open_path_with_options(&p, true).unwrap();
+        assert!(
+            opened_opt_in.sheets[0].root.children[0].collapsed,
+            "{ext}: opt-in open must restore collapsed branch"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

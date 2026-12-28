@@ -68,28 +68,6 @@ fn ui_theme_radios(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn top_bar_visibility_menu(app: &mut App, ui: &mut egui::Ui) {
-    ui.checkbox(&mut app.top_bar.show_toolbar, "Show toolbar");
-    ui.separator();
-    ui.checkbox(&mut app.top_bar.theme_button, "Theme switcher (top right)");
-    ui.checkbox(&mut app.top_bar.history, "Back / Forward");
-    ui.checkbox(&mut app.top_bar.view_modes, "View modes (Map / Split / Outline)");
-    ui.checkbox(&mut app.top_bar.topic_actions, "Topic buttons (+ Subtopic, + Sibling, Delete)");
-    ui.checkbox(&mut app.top_bar.undo_redo, "Undo / Redo");
-    ui.checkbox(&mut app.top_bar.text_style, "Text formatting (B, I, U, S, Code, HL)");
-    ui.checkbox(&mut app.top_bar.text_size, "Font size (A-, A+)");
-    ui.checkbox(&mut app.top_bar.text_align, "Text alignment (L, C, R)");
-    ui.checkbox(&mut app.top_bar.link, "Link");
-    ui.checkbox(&mut app.top_bar.fit, "Fit");
-    ui.separator();
-    if ui.button("Show all").clicked() {
-        app.top_bar.set_all(true);
-    }
-    if ui.button("Hide toolbar").clicked() {
-        app.top_bar.show_toolbar = false;
-    }
-}
-
 pub fn top_bar(app: &mut App, ctx: &egui::Context) {
     let show_tb = app.top_bar.show_toolbar && app.top_bar.any_toolbar_items();
     egui::TopBottomPanel::top("menu").show(ctx, |ui| {
@@ -235,6 +213,11 @@ fn edit_menu(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.separator();
     canvas::topic_menu(app, ui);
+    ui.separator();
+    if ui.button("Preferences…\tCtrl+,").clicked() {
+        app.show_preferences = true;
+        ui.close_menu();
+    }
 }
 
 fn view_menu(app: &mut App, ui: &mut egui::Ui) {
@@ -252,44 +235,6 @@ fn view_menu(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     ui.checkbox(&mut app.show_vault_panel, "Vault sidebar (left)\tCtrl+Shift+B");
     ui.checkbox(&mut app.show_inspector, "Details panel (right)");
-    ui.menu_button("Top panel", |ui| top_bar_visibility_menu(app, ui));
-    ui.menu_button("Top panel actions", |ui| {
-        let can_delete = app.tab().selected != app.tab().ed.root().id || app.tab().selection().len() > 1;
-        if ui.button("+ Subtopic\tTab").clicked() {
-            keys::add_child(app);
-            ui.close_menu();
-        }
-        if ui.button("+ Sibling\tEnter").clicked() {
-            keys::add_sibling(app);
-            ui.close_menu();
-        }
-        if ui.add_enabled(can_delete, egui::Button::new("Delete\tDel")).clicked() {
-            keys::delete(app);
-            ui.close_menu();
-        }
-        ui.separator();
-        if ui.add_enabled(app.tab().ed.can_undo(), egui::Button::new("Undo\tCtrl+Z")).clicked() {
-            app.undo(&ctx);
-            ui.close_menu();
-        }
-        if ui.add_enabled(app.tab().ed.can_redo(), egui::Button::new("Redo\tCtrl+Y")).clicked() {
-            app.redo(&ctx);
-            ui.close_menu();
-        }
-        ui.separator();
-        ui.menu_button("Text", |ui| text_format_menu(app, ui));
-        ui.separator();
-        let link_open = app.vault.link_picker.is_some();
-        if ui.selectable_label(link_open, "Link\tCtrl+L").clicked() {
-            let sel = app.tab().selected.clone();
-            app.vault.toggle_link_picker(sel);
-            ui.close_menu();
-        }
-        if ui.button("Fit map\tCtrl+0").clicked() {
-            app.tab_mut().fit_pending = true;
-            ui.close_menu();
-        }
-    });
     ui.separator();
     if ui.add_enabled(app.vault.can_back(), egui::Button::new("Back\tAlt+Left")).clicked() {
         app.navigate_back(&ctx);
@@ -299,9 +244,6 @@ fn view_menu(app: &mut App, ui: &mut egui::Ui) {
         app.navigate_forward(&ctx);
         ui.close_menu();
     }
-    ui.separator();
-    ui.label(RichText::new("Theme").weak());
-    ui_theme_radios(app, ui);
     ui.separator();
     if ui.button("Zoom in\tCtrl++").clicked() {
         canvas::zoom_step(app, 1.2);
@@ -313,8 +255,21 @@ fn view_menu(app: &mut App, ui: &mut egui::Ui) {
         app.tab_mut().fit_pending = true;
         ui.close_menu();
     }
+    if ui.add_enabled(app.tab().ed.can_collapse_layer(), egui::Button::new("Collapse outer layer")).clicked() {
+        app.collapse_layer();
+        ui.close_menu();
+    }
+    if ui.add_enabled(app.tab().ed.can_expand_layer(), egui::Button::new("Expand next layer")).clicked() {
+        app.expand_layer();
+        ui.close_menu();
+    }
     if ui.button("Expand all").clicked() {
-        app.tab_mut().ed.expand_all();
+        app.expand_all();
+        ui.close_menu();
+    }
+    ui.separator();
+    if ui.button("Preferences…\tCtrl+,").clicked() {
+        app.show_preferences = true;
         ui.close_menu();
     }
 }
@@ -458,6 +413,22 @@ fn format_menu(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+fn toolbar_group(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let fill = ui.visuals().faint_bg_color;
+    let stroke = Stroke::new(1.0_f32, ui.visuals().widgets.noninteractive.bg_stroke.color.gamma_multiply(0.75));
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(stroke)
+        .rounding(Rounding::same(7.0))
+        .inner_margin(Margin::symmetric(3.0, 2.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                add_contents(ui);
+            });
+        });
+}
+
 fn toolbar(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
     let resolved = resolve_selected(app);
@@ -466,158 +437,241 @@ fn toolbar(app: &mut App, ui: &mut egui::Ui) {
     let rounding = ui.visuals().widgets.inactive.rounding;
 
     ui.horizontal_wrapped(|ui| {
-        let mut any_prev = false;
-        let add_sep = |ui: &mut egui::Ui, prev: &mut bool| {
-            if *prev {
-                ui.separator();
-            }
-            *prev = true;
-        };
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-        if tb.history {
-            add_sep(ui, &mut any_prev);
-            let back = icons::icon_button(
-                ui,
-                Vec2::new(24.0, 22.0),
-                app.vault.can_back(),
-                false,
-                rounding,
-                |p, c, col| icons::paint_arrow_left(p, c, 10.5, col),
-            );
-            if back.on_hover_text("Back to previous map (Alt+Left)").clicked() {
-                app.navigate_back(&ctx);
-            }
-            let fwd = icons::icon_button(
-                ui,
-                Vec2::new(24.0, 22.0),
-                app.vault.can_forward(),
-                false,
-                rounding,
-                |p, c, col| icons::paint_arrow_right(p, c, 10.5, col),
-            );
-            if fwd.on_hover_text("Forward to next map (Alt+Right)").clicked() {
-                app.navigate_forward(&ctx);
-            }
+        // 1. Navigation & View
+        if tb.history || tb.view_modes || tb.fold_layers || tb.fit {
+            toolbar_group(ui, |ui| {
+                if tb.history {
+                    let back = icons::icon_button(
+                        ui,
+                        Vec2::new(24.0, 22.0),
+                        app.vault.can_back(),
+                        false,
+                        rounding,
+                        |p, c, col| icons::paint_arrow_left(p, c, 10.5, col),
+                    );
+                    if back.on_hover_text("Back to previous map (Alt+Left)").clicked() {
+                        app.navigate_back(&ctx);
+                    }
+                    let fwd = icons::icon_button(
+                        ui,
+                        Vec2::new(24.0, 22.0),
+                        app.vault.can_forward(),
+                        false,
+                        rounding,
+                        |p, c, col| icons::paint_arrow_right(p, c, 10.5, col),
+                    );
+                    if fwd.on_hover_text("Forward to next map (Alt+Right)").clicked() {
+                        app.navigate_forward(&ctx);
+                    }
+                }
+                if tb.history && tb.view_modes {
+                    ui.add_space(3.0);
+                }
+                if tb.view_modes {
+                    ui.selectable_value(&mut app.tab_mut().view, View::Map, "Map");
+                    ui.selectable_value(&mut app.tab_mut().view, View::Both, "Split");
+                    ui.selectable_value(&mut app.tab_mut().view, View::Outline, "Outline");
+                }
+                if (tb.history || tb.view_modes) && tb.fold_layers {
+                    ui.add_space(3.0);
+                }
+                if tb.fold_layers {
+                    let can_collapse = app.tab().ed.can_collapse_layer();
+                    let can_expand = app.tab().ed.can_expand_layer();
+                    if icons::icon_button(ui, Vec2::new(24.0, 22.0), can_collapse, false, rounding, |p, c, col| {
+                        icons::paint_layers_collapse(p, c, 12.5, col);
+                    })
+                    .on_hover_text("Collapse outer layer")
+                    .clicked()
+                    {
+                        app.collapse_layer();
+                    }
+                    if icons::icon_button(ui, Vec2::new(24.0, 22.0), can_expand, false, rounding, |p, c, col| {
+                        icons::paint_layers_expand(p, c, 12.5, col);
+                    })
+                    .on_hover_text("Expand next layer")
+                    .clicked()
+                    {
+                        app.expand_layer();
+                    }
+                }
+                if (tb.history || tb.view_modes || tb.fold_layers) && tb.fit {
+                    ui.add_space(3.0);
+                }
+                if tb.fit && ui.button("Fit").on_hover_text("Fit map (Ctrl+0)").clicked() {
+                    app.tab_mut().fit_pending = true;
+                }
+            });
         }
 
-        if tb.view_modes {
-            add_sep(ui, &mut any_prev);
-            ui.selectable_value(&mut app.tab_mut().view, View::Map, "Map");
-            ui.selectable_value(&mut app.tab_mut().view, View::Both, "Split");
-            ui.selectable_value(&mut app.tab_mut().view, View::Outline, "Outline");
+        // 2. Topics & Structure (Add/Delete, Indent/Outdent, Move Up/Down)
+        if tb.topic_actions || tb.indent_actions || tb.reorder_actions {
+            let (can_up, can_down, can_indent, can_outdent) = app.move_action_availability();
+            let sel = app.tab().selected.clone();
+            toolbar_group(ui, |ui| {
+                if tb.topic_actions {
+                    if ui.button("+ Subtopic").on_hover_text("Add subtopic (Tab in Map)").clicked() {
+                        keys::add_child(app);
+                    }
+                    if ui.button("+ Sibling").on_hover_text("Add sibling (Enter)").clicked() {
+                        keys::add_sibling(app);
+                    }
+                    if ui
+                        .add_enabled(can_delete, egui::Button::new("Delete"))
+                        .on_hover_text("Delete selected topic(s) (Del)")
+                        .clicked()
+                    {
+                        keys::delete(app);
+                    }
+                }
+                if tb.topic_actions && (tb.indent_actions || tb.reorder_actions) {
+                    ui.add_space(3.0);
+                }
+                if tb.indent_actions {
+                    if icons::icon_button(ui, Vec2::new(24.0, 22.0), can_outdent, false, rounding, |p, c, col| {
+                        icons::paint_outdent(p, c, 12.0, col);
+                    })
+                    .on_hover_text("Outdent (Shift+Tab in Outline)")
+                    .clicked()
+                    {
+                        app.tab_mut().ed.outdent(&sel);
+                    }
+                    if icons::icon_button(ui, Vec2::new(24.0, 22.0), can_indent, false, rounding, |p, c, col| {
+                        icons::paint_indent(p, c, 12.0, col);
+                    })
+                    .on_hover_text("Indent (Tab in Outline)")
+                    .clicked()
+                    {
+                        app.tab_mut().ed.indent(&sel);
+                    }
+                }
+                if tb.indent_actions && tb.reorder_actions {
+                    ui.add_space(3.0);
+                }
+                if tb.reorder_actions {
+                    if icons::icon_button(ui, Vec2::new(24.0, 22.0), can_up, false, rounding, |p, c, col| {
+                        icons::paint_arrow_up(p, c, 11.0, col);
+                    })
+                    .on_hover_text("Move up (Alt+Up)")
+                    .clicked()
+                    {
+                        app.tab_mut().ed.shift(&sel, -1);
+                    }
+                    if icons::icon_button(ui, Vec2::new(24.0, 22.0), can_down, false, rounding, |p, c, col| {
+                        icons::paint_arrow_down(p, c, 11.0, col);
+                    })
+                    .on_hover_text("Move down (Alt+Down)")
+                    .clicked()
+                    {
+                        app.tab_mut().ed.shift(&sel, 1);
+                    }
+                }
+            });
         }
 
-        if tb.topic_actions {
-            add_sep(ui, &mut any_prev);
-            if ui.button("+ Subtopic").on_hover_text("Add subtopic (Tab)").clicked() {
-                keys::add_child(app);
-            }
-            if ui.button("+ Sibling").on_hover_text("Add sibling (Enter)").clicked() {
-                keys::add_sibling(app);
-            }
-            if ui
-                .add_enabled(can_delete, egui::Button::new("Delete"))
-                .on_hover_text("Delete selected topic(s) (Del)")
-                .clicked()
-            {
-                keys::delete(app);
-            }
-        }
-
+        // 3. History (Undo / Redo)
         if tb.undo_redo {
-            add_sep(ui, &mut any_prev);
-            if ui
-                .add_enabled(app.tab().ed.can_undo(), egui::Button::new("Undo"))
-                .on_hover_text("Undo (Ctrl+Z)")
-                .clicked()
-            {
-                app.undo(&ctx);
-            }
-            if ui
-                .add_enabled(app.tab().ed.can_redo(), egui::Button::new("Redo"))
-                .on_hover_text("Redo (Ctrl+Y)")
-                .clicked()
-            {
-                app.redo(&ctx);
-            }
-        }
-
-        let any_text_group = tb.text_style || tb.text_size || tb.text_align;
-        if any_text_group {
-            add_sep(ui, &mut any_prev);
-        }
-
-        if tb.text_style {
-            let fmt_buttons: [(RichText, bool, &'static str, FormatAction); 6] = [
-                (RichText::new("B").strong(), resolved.bold, "Bold (Ctrl+B)", FormatAction::Bold),
-                (RichText::new("I").italics(), resolved.italic, "Italic (Ctrl+I)", FormatAction::Italic),
-                (RichText::new("U").underline(), resolved.text_underline, "Underline (Ctrl+U)", FormatAction::Underline),
-                (
-                    RichText::new("S").strikethrough(),
-                    resolved.strikethrough,
-                    "Strikethrough (Ctrl+Shift+X)",
-                    FormatAction::Strikethrough,
-                ),
-                (RichText::new("</>").monospace(), false, "Inline code (Ctrl+`)", FormatAction::Code),
-                (RichText::new("HL"), false, "Highlight (Ctrl+Shift+H)", FormatAction::Highlight),
-            ];
-            for (text, active, tip, action) in fmt_buttons {
-                let btn = egui::Button::new(text).selected(active).min_size(Vec2::new(24.0, 22.0));
-                if ui.add(btn).on_hover_text(tip).clicked() {
-                    app.apply_format_action(&ctx, action);
+            toolbar_group(ui, |ui| {
+                if ui
+                    .add_enabled(app.tab().ed.can_undo(), egui::Button::new("Undo"))
+                    .on_hover_text("Undo (Ctrl+Z)")
+                    .clicked()
+                {
+                    app.undo(&ctx);
                 }
-            }
-        }
-
-        if tb.text_size {
-            if ui
-                .add(egui::Button::new("A-").min_size(Vec2::new(24.0, 22.0)))
-                .on_hover_text("Decrease font size")
-                .clicked()
-            {
-                app.apply_format_action(&ctx, FormatAction::SizeDelta(-2));
-            }
-            if ui
-                .add(egui::Button::new("A+").min_size(Vec2::new(24.0, 22.0)))
-                .on_hover_text("Increase font size")
-                .clicked()
-            {
-                app.apply_format_action(&ctx, FormatAction::SizeDelta(2));
-            }
-        }
-
-        if tb.text_align {
-            for (label, align, tip) in [
-                ("L", TextAlign::Left, "Align left"),
-                ("C", TextAlign::Center, "Align center"),
-                ("R", TextAlign::Right, "Align right"),
-            ] {
-                let btn = egui::Button::new(label)
-                    .selected(resolved.text_align == align)
-                    .min_size(Vec2::new(22.0, 22.0));
-                if ui.add(btn).on_hover_text(tip).clicked() {
-                    app.apply_format_action(&ctx, FormatAction::Align(align));
+                if ui
+                    .add_enabled(app.tab().ed.can_redo(), egui::Button::new("Redo"))
+                    .on_hover_text("Redo (Ctrl+Y)")
+                    .clicked()
+                {
+                    app.redo(&ctx);
                 }
-            }
+            });
         }
 
-        if tb.link || tb.fit {
-            add_sep(ui, &mut any_prev);
+        // 4. Text Formatting (Style, Size, Alignment)
+        if tb.text_style || tb.text_size || tb.text_align {
+            toolbar_group(ui, |ui| {
+                if tb.text_style {
+                    let fmt_buttons: [(RichText, bool, &'static str, FormatAction); 6] = [
+                        (RichText::new("B").strong(), resolved.bold, "Bold (Ctrl+B)", FormatAction::Bold),
+                        (RichText::new("I").italics(), resolved.italic, "Italic (Ctrl+I)", FormatAction::Italic),
+                        (
+                            RichText::new("U").underline(),
+                            resolved.text_underline,
+                            "Underline (Ctrl+U)",
+                            FormatAction::Underline,
+                        ),
+                        (
+                            RichText::new("S").strikethrough(),
+                            resolved.strikethrough,
+                            "Strikethrough (Ctrl+Shift+X)",
+                            FormatAction::Strikethrough,
+                        ),
+                        (RichText::new("</>").monospace(), false, "Inline code (Ctrl+`)", FormatAction::Code),
+                        (RichText::new("HL"), false, "Highlight (Ctrl+Shift+H)", FormatAction::Highlight),
+                    ];
+                    for (text, active, tip, action) in fmt_buttons {
+                        let btn = egui::Button::new(text).selected(active).min_size(Vec2::new(24.0, 22.0));
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            app.apply_format_action(&ctx, action);
+                        }
+                    }
+                }
+                if tb.text_style && tb.text_size {
+                    ui.add_space(3.0);
+                }
+                if tb.text_size {
+                    if ui
+                        .add(egui::Button::new("A-").min_size(Vec2::new(24.0, 22.0)))
+                        .on_hover_text("Decrease font size")
+                        .clicked()
+                    {
+                        app.apply_format_action(&ctx, FormatAction::SizeDelta(-2));
+                    }
+                    if ui
+                        .add(egui::Button::new("A+").min_size(Vec2::new(24.0, 22.0)))
+                        .on_hover_text("Increase font size")
+                        .clicked()
+                    {
+                        app.apply_format_action(&ctx, FormatAction::SizeDelta(2));
+                    }
+                }
+                if (tb.text_style || tb.text_size) && tb.text_align {
+                    ui.add_space(3.0);
+                }
+                if tb.text_align {
+                    for (label, align, tip) in [
+                        ("L", TextAlign::Left, "Align left"),
+                        ("C", TextAlign::Center, "Align center"),
+                        ("R", TextAlign::Right, "Align right"),
+                    ] {
+                        let btn = egui::Button::new(label)
+                            .selected(resolved.text_align == align)
+                            .min_size(Vec2::new(22.0, 22.0));
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            app.apply_format_action(&ctx, FormatAction::Align(align));
+                        }
+                    }
+                }
+            });
         }
 
+        // 5. Links
         if tb.link {
-            let link_open = app.vault.link_picker.is_some();
-            if ui
-                .add(egui::Button::new("Link").selected(link_open))
-                .on_hover_text("Link selected topic to another map or URL (Ctrl+L — click again to close)")
-                .clicked()
-            {
-                let sel = app.tab().selected.clone();
-                app.vault.toggle_link_picker(sel);
-            }
-        }
-        if tb.fit && ui.button("Fit").on_hover_text("Fit map (Ctrl+0)").clicked() {
-            app.tab_mut().fit_pending = true;
+            toolbar_group(ui, |ui| {
+                let link_open = app.vault.link_picker.is_some();
+                if ui
+                    .add(egui::Button::new("Link").selected(link_open))
+                    .on_hover_text("Link selected topic to another map or URL (Ctrl+L — click again to close)")
+                    .clicked()
+                {
+                    let sel = app.tab().selected.clone();
+                    app.vault.toggle_link_picker(sel);
+                }
+            });
         }
     });
 }
@@ -987,6 +1041,7 @@ fn help_window(app: &mut App, ctx: &egui::Context) {
                 ("Ctrl+Shift+T", "Reopen closed tab"),
                 ("Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"),
                 ("Ctrl+O", "Open map in a new tab"),
+                ("Ctrl+,", "Open Preferences"),
                 ("Ctrl+S / Ctrl+Shift+S", "Save / Save as"),
                 ("Ctrl+B / Ctrl+I / Ctrl+U", "Bold / Italic / Underline"),
                 ("Ctrl+Shift+X / Ctrl+` / Ctrl+Shift+H", "Strikethrough / Code / Highlight"),

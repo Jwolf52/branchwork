@@ -114,18 +114,21 @@ fn home_documents_dir() -> Option<PathBuf> {
 impl App {
     fn reset_view_state(&mut self) {
         self.editing = None;
-        self.topic_drag = None;
-        self.marquee = None;
-        self.pan_drag = false;
+        self.clear_transient_interactions();
         self.tab_mut().reset_view_state();
     }
 
     /// Replaces the current tab with a fresh blank document (e.g. MCP `new_map`).
     pub fn new_doc(&mut self) {
+        let mut doc = Document::default();
+        self.apply_new_map_defaults(&mut doc);
+        let (default_view, auto_fit) = (self.default_view, self.auto_fit_on_open);
         let tab = self.tab_mut();
-        tab.ed.load(Document::default());
+        tab.ed.load(doc);
         tab.path = None;
         tab.import_name = None;
+        tab.view = default_view;
+        tab.auto_fit = auto_fit;
         self.reset_view_state();
     }
 
@@ -197,7 +200,7 @@ impl App {
                 let p = with_ext(p, ext);
                 let res = {
                     let tab = self.tab();
-                    io::save_path(&p, &tab.ed.doc, tab.ed.active)
+                    io::save_path_with_options(&p, &tab.ed.doc, tab.ed.active, self.save_fold_state)
                 };
                 match res {
                     Ok(()) => self.set_status(ctx, format!("Exported {}", p.display())),
@@ -251,9 +254,7 @@ impl App {
         match tabs::choose_open_slot(&self.open_tabs, self.active_tab, &path) {
             OpenSlot::Existing(idx) => {
                 self.editing = None;
-                self.topic_drag = None;
-                self.marquee = None;
-                self.pan_drag = false;
+                self.clear_transient_interactions();
                 self.active_tab = idx;
                 if let Some(h) = heading {
                     let _ = self.jump_to_heading(&h);
@@ -262,8 +263,11 @@ impl App {
                 self.vault.record_visit(path);
                 self.vault.invalidate_backlinks();
             }
-            slot => match io::open_path(&path) {
-                Ok(doc) => {
+            slot => match io::open_path_with_options(&path, self.save_fold_state) {
+                Ok(mut doc) => {
+                    if !self.save_fold_state {
+                        doc.apply_max_visible_layers(self.default_map_layers);
+                    }
                     // Save goes back to the same file for Markdown maps (Branchwork's
                     // native format) and .xmind files Branchwork wrote. Anything else
                     // (XMind's own files, OPML, FreeMind, legacy .bwmap) is treated as
@@ -281,20 +285,23 @@ impl App {
 
                     match slot {
                         OpenSlot::ReuseCurrent => {
+                            let (default_view, auto_fit) = (self.default_view, self.auto_fit_on_open);
                             let tab = self.tab_mut();
                             tab.ed.load(doc);
                             tab.import_name = import_name;
                             tab.path = tab_path;
+                            tab.view = default_view;
+                            tab.auto_fit = auto_fit;
                             self.reset_view_state();
                         }
                         OpenSlot::NewTab => {
                             self.editing = None;
-                            self.topic_drag = None;
-                            self.marquee = None;
-                            self.pan_drag = false;
+                            self.clear_transient_interactions();
                             let id = self.next_tab_id;
                             self.next_tab_id += 1;
-                            let new_tab = MapTab::from_doc(id, doc, tab_path, import_name);
+                            let mut new_tab = MapTab::from_doc(id, doc, tab_path, import_name);
+                            new_tab.view = self.default_view;
+                            new_tab.auto_fit = self.auto_fit_on_open;
                             self.open_tabs.push(new_tab);
                             self.active_tab = self.open_tabs.len() - 1;
                         }
@@ -377,7 +384,7 @@ impl App {
         }
         let res = {
             let tab = &self.open_tabs[idx];
-            io::save_path(&p, &tab.ed.doc, tab.ed.active)
+            io::save_path_with_options(&p, &tab.ed.doc, tab.ed.active, self.save_fold_state)
         };
         match res {
             Ok(()) => {

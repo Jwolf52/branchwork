@@ -360,6 +360,41 @@ impl Topic {
         }
     }
 
+    /// True if this topic (with children) or any descendant is currently collapsed.
+    pub fn any_collapsed(&self) -> bool {
+        (!self.children.is_empty() && self.collapsed)
+            || self.children.iter().any(Topic::any_collapsed)
+    }
+
+    /// Expands this topic and every descendant.
+    pub fn expand_all(&mut self) {
+        self.collapsed = false;
+        for c in &mut self.children {
+            c.expand_all();
+        }
+    }
+
+    /// Shows exactly `max_layers` layers (1 = central topic only,
+    /// 2 = central + main subtopics, etc.), expanding shallower topics and
+    /// collapsing the outermost visible layer when it has children.
+    pub fn collapse_beyond_layers(&mut self, max_layers: usize) {
+        fn go(t: &mut Topic, depth: usize, max_layers: usize) {
+            if t.children.is_empty() {
+                t.collapsed = false;
+                return;
+            }
+            if depth + 1 >= max_layers {
+                t.collapsed = true;
+            } else {
+                t.collapsed = false;
+                for c in &mut t.children {
+                    go(c, depth + 1, max_layers);
+                }
+            }
+        }
+        go(self, 0, max_layers.max(1));
+    }
+
     /// Rough heap + struct memory footprint in bytes, used to bound history caches.
     pub fn approx_bytes(&self) -> usize {
         std::mem::size_of::<Topic>()
@@ -435,6 +470,38 @@ impl Document {
         Self { sheets: vec![Sheet::new("Sheet 1", root)] }
     }
 
+    /// True if any topic with children on any sheet is currently collapsed.
+    pub fn any_collapsed(&self) -> bool {
+        self.sheets.iter().any(|s| s.root.any_collapsed())
+    }
+
+    /// Expands every topic on every sheet.
+    pub fn expand_all(&mut self) {
+        for s in &mut self.sheets {
+            s.root.expand_all();
+        }
+    }
+
+    /// Applies a default visible layer depth across every sheet in the document.
+    /// `None` expands all layers; `Some(1)` shows only the central topic.
+    pub fn apply_max_visible_layers(&mut self, max_layers: Option<usize>) {
+        match max_layers {
+            Some(n) => {
+                for s in &mut self.sheets {
+                    s.root.collapse_beyond_layers(n);
+                }
+            }
+            None => self.expand_all(),
+        }
+    }
+
+    /// Returns a copy of this document with every branch expanded.
+    pub fn expanded_clone(&self) -> Self {
+        let mut copy = self.clone();
+        copy.expand_all();
+        copy
+    }
+
     pub fn approx_bytes(&self) -> usize {
         std::mem::size_of::<Document>() + self.sheets.iter().map(Sheet::approx_bytes).sum::<usize>()
     }
@@ -461,5 +528,28 @@ mod tests {
         assert_eq!(root.parent_of(&bid), Some((aid.clone(), 0)));
         assert_eq!(root.depth_of(&aid), Some(1));
         assert_eq!(root.count(), 3);
+    }
+
+    #[test]
+    fn collapse_beyond_layers_sets_exact_depth() {
+        let leaf = Topic::new("leaf");
+        let sub = Topic::new("sub").with_children(vec![leaf]);
+        let branch = Topic::new("branch").with_children(vec![sub]);
+        let mut doc = Document::from_root(Topic::new("root").with_children(vec![branch]));
+
+        doc.apply_max_visible_layers(Some(1));
+        assert_eq!(doc.sheets[0].root.visible_order().len(), 1);
+        assert!(doc.sheets[0].root.collapsed);
+
+        doc.apply_max_visible_layers(Some(2));
+        assert_eq!(doc.sheets[0].root.visible_order().len(), 2);
+        assert!(!doc.sheets[0].root.collapsed);
+        assert!(doc.sheets[0].root.children[0].collapsed);
+
+        doc.apply_max_visible_layers(Some(3));
+        assert_eq!(doc.sheets[0].root.visible_order().len(), 3);
+
+        doc.apply_max_visible_layers(None);
+        assert_eq!(doc.sheets[0].root.visible_order().len(), 4);
     }
 }

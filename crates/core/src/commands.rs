@@ -21,8 +21,12 @@ pub struct Editor {
     undo: VecDeque<(Document, usize)>,
     redo: VecDeque<(Document, usize)>,
     last_tag: Option<String>,
-    /// Increases on every change; compare with a saved value to know if dirty.
+    /// Increases on every document edit; compare with a saved value to know if dirty.
     pub revision: u64,
+    /// Increases on view-only tree changes (such as collapsing branches when
+    /// fold state is not saved) so layout/render caches rebuild without
+    /// marking the document dirty.
+    pub view_revision: u64,
 }
 
 impl Default for Editor {
@@ -33,7 +37,20 @@ impl Default for Editor {
 
 impl Editor {
     pub fn new(doc: Document) -> Self {
-        Self { doc, active: 0, undo: VecDeque::new(), redo: VecDeque::new(), last_tag: None, revision: 0 }
+        Self {
+            doc,
+            active: 0,
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
+            last_tag: None,
+            revision: 0,
+            view_revision: 0,
+        }
+    }
+
+    /// Combined monotonic counter for render/layout caches.
+    pub fn render_revision(&self) -> (u64, u64) {
+        (self.revision, self.view_revision)
     }
 
     pub fn sheet(&self) -> &Sheet {
@@ -172,7 +189,11 @@ impl Editor {
 
     /// Replace the whole document (open/new). Clears history.
     pub fn load(&mut self, doc: Document) {
-        *self = Self { revision: self.revision + 1, ..Self::new(doc) };
+        *self = Self {
+            revision: self.revision + 1,
+            view_revision: self.view_revision + 1,
+            ..Self::new(doc)
+        };
     }
 
     fn topic_mut(&mut self, id: &str) -> Option<&mut Topic> {
@@ -233,26 +254,29 @@ impl Editor {
     }
 
     /// Moves `id` to be child number `index` of `new_parent`.
-    /// Refuses moves into its own subtree or of the root.
+    /// Refuses moves into its own subtree, moves of the root, or no-op moves
+    /// that leave the topic at the exact same position.
     pub fn move_topic(&mut self, id: &str, new_parent: &str, index: usize) -> bool {
         let Some((old_parent, old_idx)) = self.root().parent_of(id) else { return false };
         match self.topic(id) {
             Some(t) if !t.contains(new_parent) => {}
             _ => return false,
         }
-        if self.topic(new_parent).is_none() {
-            return false;
+        let Some(np_len) = self.topic(new_parent).map(|t| t.children.len()) else { return false };
+        let mut target_idx = index.min(np_len);
+        if old_parent == new_parent {
+            if target_idx > old_idx {
+                target_idx -= 1;
+            }
+            if target_idx == old_idx {
+                return false;
+            }
         }
         self.checkpoint(None);
         let node = self.topic_mut(&old_parent).unwrap().children.remove(old_idx);
-        let mut index = index;
-        if old_parent == new_parent && index > old_idx {
-            index -= 1;
-        }
         let np = self.topic_mut(new_parent).unwrap();
         np.collapsed = false;
-        let index = index.min(np.children.len());
-        np.children.insert(index, node);
+        np.children.insert(target_idx, node);
         true
     }
 
@@ -287,28 +311,145 @@ impl Editor {
         true
     }
 
+    fn record_fold_change(&mut self, record_edit: bool) {
+        if record_edit {
+            self.checkpoint(None);
+        } else {
+            self.view_revision += 1;
+        }
+    }
+
     pub fn set_collapsed(&mut self, id: &str, collapsed: bool) -> bool {
+        self.set_collapsed_with_history(id, collapsed, false)
+    }
+
+    /// Collapses or expands `id`. When `record_edit` is `false` (default),
+    /// folding is treated as transient view state (no undo step, does not mark
+    /// the document dirty) while bumping `view_revision` for render caches.
+    pub fn set_collapsed_with_history(&mut self, id: &str, collapsed: bool, record_edit: bool) -> bool {
         match self.topic(id) {
             Some(t) if !t.children.is_empty() && t.collapsed != collapsed => {}
             _ => return false,
         }
-        self.checkpoint(None);
+        self.record_fold_change(record_edit);
         self.topic_mut(id).unwrap().collapsed = collapsed;
         true
     }
 
     pub fn toggle_collapsed(&mut self, id: &str) -> bool {
-        let Some(c) = self.topic(id).map(|t| t.collapsed) else { return false };
-        self.set_collapsed(id, !c)
+        self.toggle_collapsed_with_history(id, false)
     }
 
-    pub fn expand_all(&mut self) {
-        self.checkpoint(None);
-        fn go(t: &mut Topic) {
-            t.collapsed = false;
-            t.children.iter_mut().for_each(go);
+    pub fn toggle_collapsed_with_history(&mut self, id: &str, record_edit: bool) -> bool {
+        let Some(c) = self.topic(id).map(|t| t.collapsed) else { return false };
+        self.set_collapsed_with_history(id, !c, record_edit)
+    }
+
+    pub fn expand_all(&mut self) -> bool {
+        self.expand_all_with_history(false)
+    }
+
+    pub fn expand_all_with_history(&mut self, record_edit: bool) -> bool {
+        if !self.sheet().root.any_collapsed() {
+            return false;
         }
-        go(&mut self.sheet_mut().root);
+        self.record_fold_change(record_edit);
+        self.sheet_mut().root.expand_all();
+        true
+    }
+
+    /// True if at least one visible topic is collapsed and can be expanded.
+    pub fn can_expand_layer(&self) -> bool {
+        fn has_visible_collapsed(t: &Topic) -> bool {
+            if t.children.is_empty() {
+                return false;
+            }
+            if t.collapsed {
+                return true;
+            }
+            t.children.iter().any(has_visible_collapsed)
+        }
+        has_visible_collapsed(self.root())
+    }
+
+    /// True if at least one visible topic has expanded children that can be collapsed.
+    pub fn can_collapse_layer(&self) -> bool {
+        !self.root().children.is_empty() && !self.root().collapsed
+    }
+
+    pub fn expand_layer(&mut self) -> bool {
+        self.expand_layer_with_history(false)
+    }
+
+    /// Expands the shallowest currently-visible collapsed layer across the sheet.
+    pub fn expand_layer_with_history(&mut self, record_edit: bool) -> bool {
+        fn find_min_collapsed(t: &Topic, depth: usize, best: &mut Option<usize>) {
+            if t.children.is_empty() {
+                return;
+            }
+            if t.collapsed {
+                *best = Some(best.map_or(depth, |b| b.min(depth)));
+                return;
+            }
+            for c in &t.children {
+                find_min_collapsed(c, depth + 1, best);
+            }
+        }
+        fn expand_at_depth(t: &mut Topic, depth: usize, target: usize) {
+            if t.children.is_empty() {
+                return;
+            }
+            if depth == target {
+                t.collapsed = false;
+                return;
+            }
+            if !t.collapsed {
+                for c in &mut t.children {
+                    expand_at_depth(c, depth + 1, target);
+                }
+            }
+        }
+        let mut target = None;
+        find_min_collapsed(self.root(), 0, &mut target);
+        let Some(target) = target else { return false };
+        self.record_fold_change(record_edit);
+        expand_at_depth(&mut self.sheet_mut().root, 0, target);
+        true
+    }
+
+    pub fn collapse_layer(&mut self) -> bool {
+        self.collapse_layer_with_history(false)
+    }
+
+    /// Collapses the deepest currently-visible expanded layer across the sheet.
+    pub fn collapse_layer_with_history(&mut self, record_edit: bool) -> bool {
+        fn find_max_expanded(t: &Topic, depth: usize, best: &mut Option<usize>) {
+            if t.children.is_empty() || t.collapsed {
+                return;
+            }
+            *best = Some(best.map_or(depth, |b| b.max(depth)));
+            for c in &t.children {
+                find_max_expanded(c, depth + 1, best);
+            }
+        }
+        fn collapse_at_depth(t: &mut Topic, depth: usize, target: usize) {
+            if t.children.is_empty() || t.collapsed {
+                return;
+            }
+            if depth == target {
+                t.collapsed = true;
+                return;
+            }
+            for c in &mut t.children {
+                collapse_at_depth(c, depth + 1, target);
+            }
+        }
+        let mut target = None;
+        find_max_expanded(self.root(), 0, &mut target);
+        let Some(target) = target else { return false };
+        self.record_fold_change(record_edit);
+        collapse_at_depth(&mut self.sheet_mut().root, 0, target);
+        true
     }
 
     /// Pastes a copy of `subtree` as the last child of `parent`.
@@ -461,14 +602,57 @@ impl Editor {
     /// Moves several topics to the end of `new_parent`'s children as one
     /// undo step. Topics that contain `new_parent` stay where they are.
     pub fn move_many(&mut self, ids: &[TopicId], new_parent: &str) -> usize {
+        self.move_many_at(ids, new_parent, usize::MAX)
+    }
+
+    /// Moves several topics into `new_parent`'s children at `index` (measured
+    /// before removal) as one undo step. Topics that contain `new_parent` stay
+    /// where they are. Returns `0` without recording an undo step if nothing
+    /// changes order.
+    pub fn move_many_at(&mut self, ids: &[TopicId], new_parent: &str, index: usize) -> usize {
         let movable: Vec<TopicId> = self
             .top_level(ids)
             .into_iter()
             .filter(|id| self.topic(id).is_some_and(|t| !t.contains(new_parent)))
             .collect();
-        if movable.is_empty() || self.topic(new_parent).is_none() {
+        if movable.is_empty() {
             return 0;
         }
+        let Some(parent_children) = self.topic(new_parent).map(|t| t.children.iter().map(|c| c.id.clone()).collect::<Vec<_>>()) else {
+            return 0;
+        };
+        let insert_at = index.min(parent_children.len());
+
+        // Check whether removing & re-inserting leaves the exact same order.
+        let mut all_in_parent = true;
+        let mut adjusted = insert_at;
+        for id in &movable {
+            match self.root().parent_of(id) {
+                Some((p, idx)) if p == new_parent => {
+                    if idx < insert_at {
+                        adjusted = adjusted.saturating_sub(1);
+                    }
+                }
+                _ => all_in_parent = false,
+            }
+        }
+        if all_in_parent {
+            let mut simulated: Vec<&str> = parent_children
+                .iter()
+                .map(String::as_str)
+                .filter(|cid| !movable.iter().any(|m| m == cid))
+                .collect();
+            let pos = adjusted.min(simulated.len());
+            for (offset, id) in movable.iter().enumerate() {
+                simulated.insert(pos + offset, id.as_str());
+            }
+            if simulated.len() == parent_children.len()
+                && simulated.iter().zip(&parent_children).all(|(a, b)| *a == b.as_str())
+            {
+                return 0;
+            }
+        }
+
         self.checkpoint(None);
         let mut nodes = Vec::new();
         for id in &movable {
@@ -479,12 +663,24 @@ impl Editor {
         let np = self.topic_mut(new_parent).unwrap();
         np.collapsed = false;
         let n = nodes.len();
-        np.children.extend(nodes);
+        let pos = adjusted.min(np.children.len());
+        np.children.splice(pos..pos, nodes);
         n
     }
 
-    /// Collapses or expands several topics as one undo step.
+    /// Collapses or expands several topics (transient view state by default).
     pub fn set_collapsed_many(&mut self, ids: &[TopicId], collapsed: bool) -> bool {
+        self.set_collapsed_many_with_history(ids, collapsed, false)
+    }
+
+    /// Collapses or expands several topics, optionally recording an undo step
+    /// and bumping `revision` when fold state is being persisted.
+    pub fn set_collapsed_many_with_history(
+        &mut self,
+        ids: &[TopicId],
+        collapsed: bool,
+        record_edit: bool,
+    ) -> bool {
         let todo: Vec<TopicId> = ids
             .iter()
             .filter(|id| self.topic(id).is_some_and(|t| !t.children.is_empty() && t.collapsed != collapsed))
@@ -493,7 +689,7 @@ impl Editor {
         if todo.is_empty() {
             return false;
         }
-        self.checkpoint(None);
+        self.record_fold_change(record_edit);
         for id in todo {
             self.topic_mut(&id).unwrap().collapsed = collapsed;
         }
@@ -720,5 +916,110 @@ mod tests {
         assert!(ed.undo.len() <= 12, "expected byte budget eviction, got {} undo steps", ed.undo.len());
         let total: usize = ed.undo.iter().map(|(d, _)| d.approx_bytes()).sum();
         assert!(total <= MAX_HISTORY_BYTES + 2_000_000, "unexpected total bytes: {total}");
+    }
+
+    #[test]
+    fn fold_is_transient_by_default_and_recorded_when_enabled() {
+        let (mut ed, root) = editor();
+        let a = ed.add_child(&root, "a").unwrap();
+        let _a1 = ed.add_child(&a, "a1").unwrap();
+        let saved_rev = ed.revision;
+        let view_rev = ed.view_revision;
+
+        // Default (transient): does not bump revision, does bump view_revision.
+        assert!(ed.set_collapsed(&a, true));
+        assert!(ed.topic(&a).unwrap().collapsed);
+        assert_eq!(ed.revision, saved_rev);
+        assert_eq!(ed.view_revision, view_rev + 1);
+
+        assert!(ed.expand_all());
+        assert!(!ed.topic(&a).unwrap().collapsed);
+        assert_eq!(ed.revision, saved_rev);
+        assert_eq!(ed.view_revision, view_rev + 2);
+        // No-op when nothing is collapsed.
+        assert!(!ed.expand_all());
+        assert_eq!(ed.view_revision, view_rev + 2);
+
+        // Recorded mode: marks document dirty and participates in undo.
+        assert!(ed.set_collapsed_with_history(&a, true, true));
+        assert!(ed.topic(&a).unwrap().collapsed);
+        assert_eq!(ed.revision, saved_rev + 1);
+        assert!(ed.undo());
+        assert!(!ed.topic(&a).unwrap().collapsed);
+    }
+
+    #[test]
+    fn move_topic_and_move_many_at_reorder_siblings() {
+        let (mut ed, root) = editor();
+        let a = ed.add_child(&root, "a").unwrap();
+        let b = ed.add_child(&root, "b").unwrap();
+        let c = ed.add_child(&root, "c").unwrap();
+        let d = ed.add_child(&root, "d").unwrap();
+        let rev0 = ed.revision;
+
+        // No-op moves must not record undo steps or bump revision.
+        assert!(!ed.move_topic(&b, &root, 1));
+        assert!(!ed.move_topic(&b, &root, 2));
+        assert_eq!(ed.revision, rev0);
+
+        // Move a down between c and d (before index 3).
+        assert!(ed.move_topic(&a, &root, 3));
+        assert_eq!(ed.root().shape(), "root\n  b\n  c\n  a\n  d\n");
+        assert!(ed.undo());
+        assert_eq!(ed.root().shape(), "root\n  a\n  b\n  c\n  d\n");
+
+        // Move multiple siblings [c, d] to the top in one undo step.
+        assert_eq!(ed.move_many_at(&[c.clone(), d.clone()], &root, 0), 2);
+        assert_eq!(ed.root().shape(), "root\n  c\n  d\n  a\n  b\n");
+
+        // Re-dropping [c, d] at the top is a no-op.
+        let rev1 = ed.revision;
+        assert_eq!(ed.move_many_at(&[c, d], &root, 0), 0);
+        assert_eq!(ed.revision, rev1);
+
+        assert!(ed.undo());
+        assert_eq!(ed.root().shape(), "root\n  a\n  b\n  c\n  d\n");
+        let _ = b;
+    }
+
+    #[test]
+    fn collapse_and_expand_by_layer() {
+        let (mut ed, root) = editor();
+        let a = ed.add_child(&root, "a").unwrap();
+        let a1 = ed.add_child(&a, "a1").unwrap();
+        let _a1x = ed.add_child(&a1, "a1x").unwrap();
+        let b = ed.add_child(&root, "b").unwrap();
+        let _b1 = ed.add_child(&b, "b1").unwrap();
+
+        assert!(ed.can_collapse_layer());
+        assert!(!ed.can_expand_layer());
+
+        // Collapse depth 2 (hides a1x).
+        assert!(ed.collapse_layer());
+        assert_eq!(ed.root().visible_order().len(), 5); // root, a, a1, b, b1
+        assert!(ed.topic(&a1).unwrap().collapsed);
+        assert!(!ed.topic(&a).unwrap().collapsed);
+
+        // Collapse depth 1 (hides a1 and b1).
+        assert!(ed.collapse_layer());
+        assert_eq!(ed.root().visible_order().len(), 3); // root, a, b
+        assert!(ed.topic(&a).unwrap().collapsed);
+        assert!(ed.topic(&b).unwrap().collapsed);
+
+        // Collapse depth 0 (shows only root).
+        assert!(ed.collapse_layer());
+        assert_eq!(ed.root().visible_order().len(), 1);
+        assert!(!ed.can_collapse_layer());
+        assert!(!ed.collapse_layer());
+
+        // Expand layer by layer back out.
+        assert!(ed.expand_layer());
+        assert_eq!(ed.root().visible_order().len(), 3);
+        assert!(ed.expand_layer());
+        assert_eq!(ed.root().visible_order().len(), 5);
+        assert!(ed.expand_layer());
+        assert_eq!(ed.root().visible_order().len(), 6);
+        assert!(!ed.can_expand_layer());
+        assert!(!ed.expand_layer());
     }
 }

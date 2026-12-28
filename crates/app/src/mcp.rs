@@ -382,8 +382,9 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
                 return Err("save writes .md or .xmind; use export for other formats".into());
             }
             {
+                let save_fold = app.save_fold_state;
                 let tab = app.tab_mut();
-                io::save_path(&path, &tab.ed.doc, tab.ed.active)?;
+                io::save_path_with_options(&path, &tab.ed.doc, tab.ed.active, save_fold)?;
                 tab.saved_rev = tab.ed.revision;
                 tab.path = Some(path.clone());
             }
@@ -402,9 +403,9 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
             };
             if fmt == Format::Markdown && args.get("sheet").is_some() {
                 let single = bw_core::model::Document { sheets: vec![tab.ed.doc.sheets[sheet].clone()] };
-                io::save_path(&path, &single, 0)?;
+                io::save_path_with_options(&path, &single, 0, app.save_fold_state)?;
             } else {
-                io::save_path(&path, &tab.ed.doc, sheet)?;
+                io::save_path_with_options(&path, &tab.ed.doc, sheet, app.save_fold_state)?;
             }
             app.set_status(ctx, format!("Exported {} (by agent)", path.display()));
             Ok(json!({"exported": path.display().to_string()}))
@@ -413,7 +414,8 @@ fn app_tool(app: &mut App, ctx: &egui::Context, tool: &str, args: &Value) -> Res
             let path = abs_path(args)?;
             check_discard(app, args)?;
             // Check first, so a bad file is reported to the agent, not in a dialog.
-            io::open_path(&path).map_err(|e| format!("could not open {}: {e}", path.display()))?;
+            io::open_path_with_options(&path, app.save_fold_state)
+                .map_err(|e| format!("could not open {}: {e}", path.display()))?;
             app.open_file(path);
             let v = automation::call(&mut app.tab_mut().ed, "get_document", &json!({}));
             match v {

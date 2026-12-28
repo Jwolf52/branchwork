@@ -85,6 +85,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         app.vault.open_quick_switcher();
         return;
     }
+    if key(ctx, Modifiers::COMMAND, Key::Comma) {
+        app.end_edit(ctx, true);
+        app.show_preferences = !app.show_preferences;
+        return;
+    }
     if key(ctx, Modifiers::COMMAND, Key::L) {
         app.end_edit(ctx, true);
         let sel = app.tab().selected.clone();
@@ -197,7 +202,12 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
         app.select_many(all, false);
     }
     if key(ctx, Modifiers::NONE, Key::Escape) {
-        app.tab_mut().multi.clear();
+        if app.topic_drag.is_some() || app.outline_drag.is_some() {
+            app.topic_drag = None;
+            app.outline_drag = None;
+        } else {
+            app.tab_mut().multi.clear();
+        }
     }
 
     // Move topics among siblings.
@@ -282,14 +292,14 @@ fn outline_arrows(app: &mut App, ctx: &egui::Context) {
     let (has_kids, collapsed) = app.tab().ed.topic(&sel).map(|t| (!t.children.is_empty(), t.collapsed)).unwrap_or_default();
     if key(ctx, Modifiers::NONE, Key::ArrowLeft) {
         if has_kids && !collapsed {
-            app.tab_mut().ed.set_collapsed(&sel, true);
+            app.set_collapsed(&sel, true);
         } else if let Some((p, _)) = app.tab().ed.root().parent_of(&sel) {
             app.select(p);
         }
     }
     if key(ctx, Modifiers::NONE, Key::ArrowRight) && has_kids {
         if collapsed {
-            app.tab_mut().ed.set_collapsed(&sel, false);
+            app.set_collapsed(&sel, false);
         } else if let Some(c) = app.tab().ed.topic(&sel).and_then(|t| t.children.first()) {
             let id = c.id.clone();
             app.select(id);
@@ -327,7 +337,7 @@ pub fn toggle_fold(app: &mut App) {
         .filter_map(|id| app.tab().ed.topic(id))
         .filter(|t| !t.children.is_empty())
         .all(|t| t.collapsed);
-    app.tab_mut().ed.set_collapsed_many(&sel, !all_folded);
+    app.set_collapsed_many(&sel, !all_folded);
     // Topics hidden inside a folded one can't stay selected.
     let visible: Vec<_> = {
         let ed = &app.tab().ed;

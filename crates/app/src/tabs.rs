@@ -21,6 +21,7 @@ const MIN_CLOSED_TABS: usize = 3;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RenderCacheKey {
     pub rev: u64,
+    pub view_rev: u64,
     pub active_sheet: usize,
     pub theme_gen: u64,
     pub ppp_bits: u32,
@@ -251,10 +252,10 @@ impl ClosedTab {
         }
     }
 
-    pub fn into_map_tab(self, id: u64) -> Option<MapTab> {
+    pub fn into_map_tab(self, id: u64, preserve_fold_state: bool) -> Option<MapTab> {
         let doc = match self.doc {
             Some(d) => d,
-            None => bw_core::io::open_path(self.path.as_deref()?).ok()?,
+            None => bw_core::io::open_path_with_options(self.path.as_deref()?, preserve_fold_state).ok()?,
         };
         let mut tab = MapTab::from_doc(id, doc, self.path, self.import_name);
         if self.active_sheet < tab.ed.doc.sheets.len() {
@@ -353,11 +354,12 @@ pub fn reopen_closed_tab(
     active: &mut usize,
     closed: &mut Vec<ClosedTab>,
     next_id: &mut u64,
+    preserve_fold_state: bool,
 ) -> Option<usize> {
     while let Some(snap) = closed.pop() {
         let target_idx = snap.index;
         let id = *next_id;
-        let Some(restored) = snap.into_map_tab(id) else {
+        let Some(restored) = snap.into_map_tab(id, preserve_fold_state) else {
             continue;
         };
         *next_id += 1;
@@ -452,7 +454,7 @@ mod tests {
         assert_eq!(active, 0);
         assert_eq!(closed.len(), 1);
 
-        let reopened = reopen_closed_tab(&mut tabs, &mut active, &mut closed, &mut next_id);
+        let reopened = reopen_closed_tab(&mut tabs, &mut active, &mut closed, &mut next_id, false);
         assert_eq!(reopened, Some(1));
         assert_eq!(active, 1);
         assert_eq!(tabs[1].tab_title(), "Second");
@@ -553,7 +555,7 @@ mod tests {
         assert_eq!(closed.len(), 1);
         assert!(closed[0].doc.is_none(), "clean file-backed tab must not keep Document in RAM");
 
-        let reopened = reopen_closed_tab(&mut tabs, &mut active, &mut closed, &mut next_id);
+        let reopened = reopen_closed_tab(&mut tabs, &mut active, &mut closed, &mut next_id, false);
         assert_eq!(reopened, Some(0));
         assert_eq!(tabs[0].ed.root().title, "Saved Map");
         assert_eq!(tabs[0].ed.root().children.len(), 1);

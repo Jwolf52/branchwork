@@ -12,6 +12,7 @@ mod menus;
 mod omarchy;
 mod outline;
 mod pinch;
+mod preferences;
 mod settings;
 mod tabs;
 mod vault_panel;
@@ -19,7 +20,7 @@ mod vault_panel;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use bw_core::model::{Color, TextAlign, Topic, TopicId};
+use bw_core::model::{Color, EdgeStyle, LayoutKind, TextAlign, Topic, TopicId};
 use bw_core::richtext::toggle_wrap_marker;
 use bw_core::theme::{self, OmarchyPalette};
 use bw_core::vault::{self, LinkTarget};
@@ -89,6 +90,15 @@ fn main() -> eframe::Result<()> {
                 omarchy_watcher: Some(omarchy_watcher),
                 show_inspector: settings.inspector_open,
                 show_vault_panel: settings.vault_panel_open,
+                default_inspector_open: settings.inspector_open,
+                default_vault_panel_open: settings.vault_panel_open,
+                save_fold_state: settings.save_fold_state,
+                default_map_layers: settings.default_map_layers,
+                default_view: settings.default_view,
+                auto_fit_on_open: settings.auto_fit_on_open,
+                default_layout: settings.default_layout,
+                default_map_theme: settings.default_map_theme.clone(),
+                default_edge_style: settings.default_edge_style,
                 top_bar: settings.top_bar.clone(),
                 vault: vault_state,
                 saved_settings: settings,
@@ -96,6 +106,17 @@ fn main() -> eframe::Result<()> {
                 mcp: mcp::Server::start(&cc.egui_ctx),
                 ..App::default()
             };
+            {
+                let mut doc = bw_core::model::Document::default();
+                app.apply_new_map_defaults(&mut doc);
+                let (default_view, auto_fit) = (app.default_view, app.auto_fit_on_open);
+                let tab = app.tab_mut();
+                tab.ed.load(doc);
+                tab.saved_rev = tab.ed.revision;
+                tab.view = default_view;
+                tab.auto_fit = auto_fit;
+                tab.selected = tab.ed.root().id.clone();
+            }
             if let Some(p) = start_file {
                 app.open_file(p);
             }
@@ -200,10 +221,22 @@ pub struct App {
     pub last_text_target: TextTarget,
     pub last_canvas: Vec2,
     pub topic_drag: Option<TopicDrag>,
+    pub outline_drag: Option<TopicDrag>,
     pub clipboard: Option<Topic>,
     pub show_inspector: bool,
     pub show_vault_panel: bool,
+    pub default_inspector_open: bool,
+    pub default_vault_panel_open: bool,
+    pub save_fold_state: bool,
+    pub default_map_layers: Option<usize>,
+    pub default_view: View,
+    pub auto_fit_on_open: bool,
+    pub default_layout: LayoutKind,
+    pub default_map_theme: String,
+    pub default_edge_style: EdgeStyle,
     pub top_bar: settings::ToolbarConfig,
+    pub show_preferences: bool,
+    pub prefs_tab: preferences::PrefsTab,
     pub theme_gen: u64,
     pub vault: vault_panel::VaultState,
     child_procs: Vec<std::process::Child>,
@@ -248,10 +281,22 @@ impl Default for App {
             last_text_target: TextTarget::None,
             last_canvas: Vec2::ZERO,
             topic_drag: None,
+            outline_drag: None,
             clipboard: None,
             show_inspector: true,
             show_vault_panel: false,
+            default_inspector_open: true,
+            default_vault_panel_open: false,
+            save_fold_state: false,
+            default_map_layers: None,
+            default_view: View::Map,
+            auto_fit_on_open: true,
+            default_layout: LayoutKind::default(),
+            default_map_theme: theme::DEFAULT_THEME.to_string(),
+            default_edge_style: EdgeStyle::default(),
             top_bar: settings::ToolbarConfig::default(),
+            show_preferences: false,
+            prefs_tab: preferences::PrefsTab::default(),
             theme_gen: 0,
             vault: vault_panel::VaultState::default(),
             child_procs: Vec::new(),
@@ -296,7 +341,79 @@ fn format_markers(action: FormatAction) -> Option<(&'static str, &'static str)> 
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum DropAction {
+    Reorder { parent: TopicId, index: usize },
+    Reparent { target: TopicId },
+}
+
+fn topic_move_action_availability(root: &Topic, sel: &str) -> (bool, bool, bool, bool) {
+    let Some((parent, idx)) = root.parent_of(sel) else {
+        return (false, false, false, false);
+    };
+    let sibling_count = root.find(&parent).map_or(0, |p| p.children.len());
+    (idx > 0, idx + 1 < sibling_count, idx > 0, root.parent_of(&parent).is_some())
+}
+
 impl App {
+    pub fn clear_transient_interactions(&mut self) {
+        self.topic_drag = None;
+        self.outline_drag = None;
+        self.marquee = None;
+        self.pan_drag = false;
+    }
+
+    pub fn move_action_availability(&self) -> (bool, bool, bool, bool) {
+        topic_move_action_availability(self.tab().ed.root(), &self.tab().selected)
+    }
+
+    pub fn reorder_is_noop(&self, dragged_id: &str, parent: &str, index: usize) -> bool {
+        if !self.tab().multi.is_empty() {
+            return false;
+        }
+        let Some((old_parent, old_idx)) = self.tab().ed.root().parent_of(dragged_id) else {
+            return true;
+        };
+        old_parent == parent && (index == old_idx || index == old_idx + 1)
+    }
+
+    pub fn apply_topic_drop(&mut self, ctx: &egui::Context, drag_id: &str, action: DropAction) -> bool {
+        match action {
+            DropAction::Reorder { parent, index } => {
+                if self.tab().multi.is_empty() {
+                    if self.tab_mut().ed.move_topic(drag_id, &parent, index) {
+                        self.set_status(ctx, "Reordered topic");
+                        return true;
+                    }
+                } else {
+                    let sel = self.selection();
+                    let moved = self.tab_mut().ed.move_many_at(&sel, &parent, index);
+                    if moved > 0 {
+                        self.set_status(ctx, format!("Reordered {moved} topics"));
+                        return true;
+                    }
+                }
+            }
+            DropAction::Reparent { target } => {
+                if self.tab().multi.is_empty() {
+                    let n = self.tab().ed.topic(&target).map(|t| t.children.len()).unwrap_or(0);
+                    if self.tab_mut().ed.move_topic(drag_id, &target, n) {
+                        self.set_status(ctx, "Moved topic");
+                        return true;
+                    }
+                } else {
+                    let sel = self.selection();
+                    let moved = self.tab_mut().ed.move_many(&sel, &target);
+                    if moved > 0 {
+                        self.set_status(ctx, format!("Moved {moved} topics"));
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn tab(&self) -> &MapTab {
         &self.open_tabs[self.active_tab.min(self.open_tabs.len() - 1)]
     }
@@ -312,11 +429,41 @@ impl App {
 
     pub fn new_tab(&mut self, ctx: &egui::Context) {
         self.end_edit(ctx, true);
-        self.topic_drag = None;
-        self.marquee = None;
-        self.pan_drag = false;
+        self.clear_transient_interactions();
         tabs::open_new_tab(&mut self.open_tabs, &mut self.active_tab, &mut self.next_tab_id);
+        let mut doc = bw_core::model::Document::default();
+        self.apply_new_map_defaults(&mut doc);
+        let (default_view, auto_fit) = (self.default_view, self.auto_fit_on_open);
+        let tab = self.tab_mut();
+        tab.ed.load(doc);
+        tab.saved_rev = tab.ed.revision;
+        tab.view = default_view;
+        tab.auto_fit = auto_fit;
+        tab.selected = tab.ed.root().id.clone();
         self.vault.invalidate_backlinks();
+    }
+
+    /// Applies the user's global new-map defaults (layout, map theme, line
+    /// style, and default visible layer depth) to a freshly created document.
+    pub fn apply_new_map_defaults(&self, doc: &mut bw_core::model::Document) {
+        self.current_settings().apply_to_new_doc(doc);
+    }
+
+    pub fn current_settings(&self) -> Settings {
+        Settings {
+            theme: self.ui_theme,
+            inspector_open: self.default_inspector_open,
+            vault_panel_open: self.default_vault_panel_open,
+            save_fold_state: self.save_fold_state,
+            default_map_layers: self.default_map_layers,
+            default_view: self.default_view,
+            auto_fit_on_open: self.auto_fit_on_open,
+            default_layout: self.default_layout,
+            default_map_theme: self.default_map_theme.clone(),
+            default_edge_style: self.default_edge_style,
+            vault: self.vault.root().map(PathBuf::from),
+            top_bar: self.top_bar.clone(),
+        }
     }
 
     pub fn switch_tab(&mut self, ctx: &egui::Context, idx: usize) {
@@ -324,9 +471,7 @@ impl App {
             return;
         }
         self.end_edit(ctx, true);
-        self.topic_drag = None;
-        self.marquee = None;
-        self.pan_drag = false;
+        self.clear_transient_interactions();
         self.tab_mut().clear_render_cache();
         self.active_tab = idx;
         if let Some(p) = self.tab().path.clone() {
@@ -366,9 +511,7 @@ impl App {
         }
         if idx == self.active_tab {
             self.end_edit(ctx, true);
-            self.topic_drag = None;
-            self.marquee = None;
-            self.pan_drag = false;
+            self.clear_transient_interactions();
             self.inspector.clear();
         }
         tabs::close_tab(
@@ -410,14 +553,13 @@ impl App {
 
     pub fn reopen_closed_tab(&mut self, ctx: &egui::Context) {
         self.end_edit(ctx, true);
-        self.topic_drag = None;
-        self.marquee = None;
-        self.pan_drag = false;
+        self.clear_transient_interactions();
         match tabs::reopen_closed_tab(
             &mut self.open_tabs,
             &mut self.active_tab,
             &mut self.closed_tabs,
             &mut self.next_tab_id,
+            self.save_fold_state,
         ) {
             Some(_) => {
                 if let Some(p) = self.tab().path.clone() {
@@ -431,6 +573,81 @@ impl App {
 
     pub fn any_dirty(&self) -> bool {
         tabs::any_dirty(&self.open_tabs)
+    }
+
+    pub fn reconcile_visible_selection(&mut self, ctx: Option<&egui::Context>) {
+        let visible: std::collections::HashSet<TopicId> =
+            self.tab().ed.root().visible_order().into_iter().map(|(id, _)| id).collect();
+        if let Some(edit_id) = self.editing.as_ref().map(|e| e.id.clone()) {
+            if !visible.contains(&edit_id) {
+                if let Some(c) = ctx {
+                    self.end_edit(c, true);
+                } else {
+                    self.editing = None;
+                }
+            }
+        }
+        let sel = self.tab().selected.clone();
+        if !visible.contains(&sel) {
+            let mut cur = sel;
+            while let Some((parent, _)) = self.tab().ed.root().parent_of(&cur) {
+                if visible.contains(&parent) {
+                    self.select(parent);
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        self.tab_mut().multi.retain(|id| visible.contains(id));
+        if self.tab().multi.len() <= 1 {
+            self.tab_mut().multi.clear();
+        }
+    }
+
+    pub fn set_collapsed(&mut self, id: &str, collapsed: bool) -> bool {
+        let record = self.save_fold_state;
+        let changed = self.tab_mut().ed.set_collapsed_with_history(id, collapsed, record);
+        if changed && collapsed {
+            self.reconcile_visible_selection(None);
+        }
+        changed
+    }
+
+    pub fn toggle_collapsed(&mut self, id: &str) -> bool {
+        let record = self.save_fold_state;
+        let changed = self.tab_mut().ed.toggle_collapsed_with_history(id, record);
+        if changed {
+            self.reconcile_visible_selection(None);
+        }
+        changed
+    }
+
+    pub fn set_collapsed_many(&mut self, ids: &[TopicId], collapsed: bool) -> bool {
+        let record = self.save_fold_state;
+        let changed = self.tab_mut().ed.set_collapsed_many_with_history(ids, collapsed, record);
+        if changed && collapsed {
+            self.reconcile_visible_selection(None);
+        }
+        changed
+    }
+
+    pub fn expand_all(&mut self) -> bool {
+        let record = self.save_fold_state;
+        self.tab_mut().ed.expand_all_with_history(record)
+    }
+
+    pub fn expand_layer(&mut self) -> bool {
+        let record = self.save_fold_state;
+        self.tab_mut().ed.expand_layer_with_history(record)
+    }
+
+    pub fn collapse_layer(&mut self) -> bool {
+        let record = self.save_fold_state;
+        let changed = self.tab_mut().ed.collapse_layer_with_history(record);
+        if changed {
+            self.reconcile_visible_selection(None);
+        }
+        changed
     }
 
     pub fn first_dirty_tab(&self) -> Option<usize> {
@@ -789,13 +1006,7 @@ impl App {
     }
 
     fn save_settings_if_changed(&mut self, _ctx: &egui::Context) {
-        let now = Settings {
-            theme: self.ui_theme,
-            inspector_open: self.show_inspector,
-            vault_panel_open: self.show_vault_panel,
-            vault: self.vault.root().map(PathBuf::from),
-            top_bar: self.top_bar.clone(),
-        };
+        let now = self.current_settings();
         if now != self.saved_settings {
             now.save();
             self.saved_settings = now;
@@ -1125,6 +1336,7 @@ impl eframe::App for App {
             }
         }
         self.modals(ctx);
+        preferences::show(self, ctx);
         vault_panel::show_modals(self, ctx);
         self.update_title(ctx);
         self.save_settings_if_changed(ctx);

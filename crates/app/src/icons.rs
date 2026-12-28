@@ -61,6 +61,93 @@ pub fn paint_arrow_right(painter: &Painter, center: Pos2, size: f32, color: Colo
     painter.add(egui::Shape::line(pts, stroke));
 }
 
+/// Up arrow `↑` (Move topic up among siblings).
+pub fn paint_arrow_up(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let half = size * 0.44;
+    let head = size * 0.30;
+    let tip = pos2(center.x, center.y - half);
+    let tail = pos2(center.x, center.y + half);
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment([tip, tail], stroke);
+    let pts = vec![
+        pos2(tip.x - head, tip.y + head),
+        tip,
+        pos2(tip.x + head, tip.y + head),
+    ];
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Down arrow `↓` (Move topic down among siblings).
+pub fn paint_arrow_down(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let half = size * 0.44;
+    let head = size * 0.30;
+    let tail = pos2(center.x, center.y - half);
+    let tip = pos2(center.x, center.y + half);
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment([tail, tip], stroke);
+    let pts = vec![
+        pos2(tip.x - head, tip.y - head),
+        tip,
+        pos2(tip.x + head, tip.y - head),
+    ];
+    painter.add(egui::Shape::line(pts, stroke));
+}
+
+/// Indent icon: horizontal lines with a right-pointing triangle pushing inward.
+pub fn paint_indent(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let h = size * 0.42;
+    let r = size * 0.48;
+    let stroke = Stroke::new(1.4_f32, color);
+    painter.line_segment([pos2(center.x - r, center.y - h), pos2(center.x + r, center.y - h)], stroke);
+    painter.line_segment([pos2(center.x + r * 0.05, center.y - h * 0.30), pos2(center.x + r, center.y - h * 0.30)], stroke);
+    painter.line_segment([pos2(center.x + r * 0.05, center.y + h * 0.30), pos2(center.x + r, center.y + h * 0.30)], stroke);
+    painter.line_segment([pos2(center.x - r, center.y + h), pos2(center.x + r, center.y + h)], stroke);
+    let arrow = vec![
+        pos2(center.x - r, center.y - h * 0.45),
+        pos2(center.x - r * 0.28, center.y),
+        pos2(center.x - r, center.y + h * 0.45),
+    ];
+    painter.add(egui::Shape::convex_polygon(arrow, color, Stroke::NONE));
+}
+
+/// Collapse outer layer icon (inward fold lines / minus inside frame).
+pub fn paint_layers_collapse(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let h = size * 0.44;
+    let r = Rect::from_center_size(center, Vec2::splat(h * 2.0));
+    let stroke = Stroke::new(1.4_f32, color);
+    painter.rect_stroke(r, Rounding::same(2.5), stroke);
+    let m = h * 0.48;
+    painter.line_segment([pos2(center.x - m, center.y), pos2(center.x + m, center.y)], stroke);
+}
+
+/// Expand next layer icon (outward fold lines / plus inside frame).
+pub fn paint_layers_expand(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let h = size * 0.44;
+    let r = Rect::from_center_size(center, Vec2::splat(h * 2.0));
+    let stroke = Stroke::new(1.4_f32, color);
+    painter.rect_stroke(r, Rounding::same(2.5), stroke);
+    let m = h * 0.48;
+    painter.line_segment([pos2(center.x - m, center.y), pos2(center.x + m, center.y)], stroke);
+    painter.line_segment([pos2(center.x, center.y - m), pos2(center.x, center.y + m)], stroke);
+}
+
+/// Outdent icon: horizontal lines with a left-pointing triangle pulling outward.
+pub fn paint_outdent(painter: &Painter, center: Pos2, size: f32, color: Color32) {
+    let h = size * 0.42;
+    let r = size * 0.48;
+    let stroke = Stroke::new(1.4_f32, color);
+    painter.line_segment([pos2(center.x - r, center.y - h), pos2(center.x + r, center.y - h)], stroke);
+    painter.line_segment([pos2(center.x + r * 0.05, center.y - h * 0.30), pos2(center.x + r, center.y - h * 0.30)], stroke);
+    painter.line_segment([pos2(center.x + r * 0.05, center.y + h * 0.30), pos2(center.x + r, center.y + h * 0.30)], stroke);
+    painter.line_segment([pos2(center.x - r, center.y + h), pos2(center.x + r, center.y + h)], stroke);
+    let arrow = vec![
+        pos2(center.x - r * 0.28, center.y - h * 0.45),
+        pos2(center.x - r, center.y),
+        pos2(center.x - r * 0.28, center.y + h * 0.45),
+    ];
+    painter.add(egui::Shape::convex_polygon(arrow, color, Stroke::NONE));
+}
+
 /// Diagonal up-right arrow `↗` (fallback link jump, link test button, backlinks).
 pub fn paint_arrow_up_right(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let half = size * 0.40;
@@ -77,6 +164,18 @@ pub fn paint_arrow_up_right(painter: &Painter, center: Pos2, size: f32, color: C
     painter.add(egui::Shape::line(pts, stroke));
 }
 
+/// Crisp 2x3 dotted drag grip square (outline row reorder handle).
+pub fn paint_drag_grip(painter: &Painter, center: Pos2, color: Color32) {
+    let dx = 2.1_f32;
+    let dy = 3.2_f32;
+    let r = 1.15_f32;
+    for row in [-1.0_f32, 0.0_f32, 1.0_f32] {
+        for col in [-1.0_f32, 1.0_f32] {
+            painter.circle_filled(pos2(center.x + col * dx, center.y + row * dy), r, color);
+        }
+    }
+}
+
 /// Crisp checkmark `✓` (selected line-colour swatch).
 pub fn paint_checkmark(painter: &Painter, center: Pos2, size: f32, color: Color32) {
     let stroke = Stroke::new(1.8_f32, color);
@@ -88,20 +187,13 @@ pub fn paint_checkmark(painter: &Painter, center: Pos2, size: f32, color: Color3
     painter.add(egui::Shape::line(pts, stroke));
 }
 
-/// A clickable icon-only button painted with the current egui theme visuals.
-pub fn icon_button(
-    ui: &mut egui::Ui,
-    size: Vec2,
+fn button_colors(
+    visuals: &egui::Visuals,
+    resp: &egui::Response,
     enabled: bool,
     selected: bool,
-    rounding: Rounding,
-    paint: impl FnOnce(&Painter, Pos2, Color32),
-) -> egui::Response {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(size, sense);
-    let visuals = ui.visuals();
-
-    let (bg, border, fg) = if !enabled {
+) -> (Color32, Stroke, Color32) {
+    if !enabled {
         (
             visuals.widgets.noninteractive.bg_fill,
             visuals.widgets.noninteractive.bg_stroke,
@@ -131,7 +223,49 @@ pub fn icon_button(
             visuals.widgets.inactive.bg_stroke,
             visuals.widgets.inactive.fg_stroke.color,
         )
-    };
+    }
+}
+
+/// A clickable icon + text label button painted with the current egui theme visuals.
+pub fn icon_label_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    font: FontId,
+    enabled: bool,
+    rounding: Rounding,
+    paint: impl FnOnce(&Painter, Pos2, Color32),
+) -> egui::Response {
+    let icon_w = 12.0_f32;
+    let gap = 5.0_f32;
+    let pad_x = 7.0_f32;
+    let height = 22.0_f32;
+    let galley = ui.fonts(|f| f.layout_no_wrap(label.to_string(), font, Color32::WHITE));
+    let width = pad_x + icon_w + gap + galley.size().x + pad_x;
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
+    let (bg, border, fg) = button_colors(ui.visuals(), &resp, enabled, false);
+
+    let painter = ui.painter();
+    painter.rect(rect, rounding, bg, border);
+    let icon_center = pos2(rect.left() + pad_x + icon_w * 0.5, rect.center().y);
+    paint(painter, icon_center, fg);
+    let text_pos = pos2(rect.left() + pad_x + icon_w + gap, rect.center().y - galley.size().y * 0.5);
+    painter.galley(text_pos, galley, fg);
+    resp
+}
+
+/// A clickable icon-only button painted with the current egui theme visuals.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    enabled: bool,
+    selected: bool,
+    rounding: Rounding,
+    paint: impl FnOnce(&Painter, Pos2, Color32),
+) -> egui::Response {
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (bg, border, fg) = button_colors(ui.visuals(), &resp, enabled, selected);
 
     let painter = ui.painter();
     painter.rect(rect, rounding, bg, border);
